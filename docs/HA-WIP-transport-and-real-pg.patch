@@ -1,0 +1,865 @@
+diff --git a/docs/HA-PROGRESS.md b/docs/HA-PROGRESS.md
+index 9826b8f..a33c043 100644
+--- a/docs/HA-PROGRESS.md
++++ b/docs/HA-PROGRESS.md
+@@ -177,3 +177,11 @@ Repository instructions read (AGENTS.md, doc/contributing.md, doc/conventions.md
+ ## Phase 7c — PostgreSQL catalog compatibility inventory
+ - Fixed, bounded read-only repeatable-read Postgres catalog queries fingerprint reviewed Homeio table/column names, data types/defaults, constraints, indexes, triggers, migration ledger, server major, locale and extension compatibility. Exact existing table policy, unknown public relations and missing/empty ledger block. Does not read application rows, log catalog expressions, copy secrets, dump or restore databases.
+ - 5/5 focused mocked-Postgres tests passed, targeted ESLint and full typecheck passed. No PostgreSQL server/client or Docker available in this executor: actual SQL and migration compatibility need a disposable real PostgreSQL integration test. Compatible catalog digests are only preflight evidence, never a restore authorization. Next: actual consistent dump/isolated restore, adapters, authenticated transport and runtime orchestration.
++
++## Phase 8h — real authenticated dataset transport
++- Explicit single-dataset private-address HTTPS listener/client using pinned TLS 1.3 mutual authentication, current role/generation/membership/marker/trust checks before, during and after streaming, and signed checkpoint receipt admission on the receiver. Only a locally approved quiesced source/spool and exact scope/offer can be read. No peer-supplied path, shell, credentials, live destination or ownership changes.
++- Bounded sequential binary framing (16 KiB metadata, 256 KiB byte chunks), source descriptor checks, rate/backpressure/capacity gates, streaming manifest reconstruction, exact size/digest verification, private no-replace object publication, target mount/inode binding, complete manifest fsync/no-replace publication. Staging attempts must start empty; failed attempts remain uncommitted for explicit recovery. Complete signed checkpoint reconstruction and actual DB restore validation still required before any activation.
++- Actual loopback mTLS transfer and disposable local filesystem tests passed 20/20 across four suites (including a multi-chunk file, empty file, changed source, revoked target, wrong offer/plan, insufficient capacity, malformed/truncated/oversized frames, wrong SHA, trailing data and replaced staging directory). Targeted ESLint and full typecheck passed in isolated draft checkout. No real multi-host ext4/XFS or Docker workload test. Transfer is not yet wired into a production scheduler/API or manual failover coordinator.
++
++## Phase 7c real PostgreSQL verification
++- Ran two opt-in integration tests against a disposable PostgreSQL 16.16 server using actual Homeio migrations in two new test databases, loopback-only SCRAM authentication. Both passed: matching catalog equality across independent OIDs; added index changes fingerprint; removal restores equality; unknown table or empty migration ledger rejected. Previous mocked PostgreSQL checks remain 5/5. A temporary third-party embedded PostgreSQL binary was unpacked outside the repository only for this test; no runtime dependency or production data/credentials added. This validates the actual catalog SQL, not database data export, restore or takeover.
+diff --git a/lib/server/modules/ha/__tests__/database-inventory.integration.test.ts b/lib/server/modules/ha/__tests__/database-inventory.integration.test.ts
+new file mode 100644
+index 0000000..250c9e9
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/database-inventory.integration.test.ts
+@@ -0,0 +1,66 @@
++import { randomUUID } from "node:crypto";
++import { Pool } from "pg";
++import { drizzle } from "drizzle-orm/node-postgres";
++import { migrate } from "drizzle-orm/node-postgres/migrator";
++import { afterAll, beforeAll, describe, expect, it } from "vitest";
++import { inspectHaDatabase } from "../database-inventory";
++
++// Explicit opt-in; fresh test databases on a dedicated loopback PostgreSQL
++// instance. Never put real Homeio production credentials in this variable.
++const testUrl = process.env.HOMEIO_HA_PG_TEST_URL;
++let admin: Pool | undefined, first: Pool | undefined, second: Pool | undefined;
++const names = ["ha_test_" + randomUUID().replaceAll("-", ""), "ha_test_" + randomUUID().replaceAll("-", "")];
++
++async function freshDatabase(url: URL, name: string) {
++  await admin!.query(`CREATE DATABASE "${name}"`);
++  const dbUrl = new URL(url);
++  dbUrl.pathname = "/" + name;
++  const pool = new Pool({ connectionString: dbUrl.toString(), max: 1 });
++  try {
++    await migrate(drizzle(pool), { migrationsFolder: "drizzle" });
++    return pool;
++  } catch (error) {
++    await pool.end();
++    throw error;
++  }
++}
++
++describe.skipIf(!testUrl)("HA actual PostgreSQL catalog compatibility (disposable loopback)", () => {
++  beforeAll(async () => {
++    const url = new URL(testUrl!);
++    if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" ||
++        url.username !== "ha_test" || !url.port || url.port === "5432" ||
++        url.pathname !== "/postgres" || !url.password || url.search || url.hash) {
++      throw new Error("Use a dedicated loopback PostgreSQL test role on a nondefault port.");
++    }
++    admin = new Pool({ connectionString: url.toString(), max: 1 });
++    first = await freshDatabase(url, names[0]);
++    second = await freshDatabase(url, names[1]);
++  }, 60_000);
++  afterAll(async () => {
++    await first?.end();
++    await second?.end();
++    if (admin) {
++      try { for (const name of names) await admin.query(`DROP DATABASE IF EXISTS "${name}"`); }
++      finally { await admin.end(); }
++    }
++  }, 30_000);
++
++  it("accepts matching freshly migrated schemas and detects structural drift", async () => {
++    const baseline = await inspectHaDatabase(first!);
++    expect(baseline.tables).toBe(31);
++    expect(await inspectHaDatabase(second!)).toEqual(baseline);
++    await second!.query("CREATE INDEX ha_test_drift ON public.users(username)");
++    expect((await inspectHaDatabase(second!)).digest).not.toBe(baseline.digest);
++    await second!.query("DROP INDEX public.ha_test_drift");
++    expect(await inspectHaDatabase(second!)).toEqual(baseline);
++  });
++
++  it("rejects an unreviewed extra table and an empty migration ledger", async () => {
++    await second!.query("CREATE TABLE public.ha_test_unknown (id integer)");
++    await expect(inspectHaDatabase(second!)).rejects.toMatchObject({ code: "conflict" });
++    await second!.query("DROP TABLE public.ha_test_unknown");
++    await second!.query("DELETE FROM drizzle.__drizzle_migrations");
++    await expect(inspectHaDatabase(second!)).rejects.toMatchObject({ code: "conflict" });
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/dataset-stream.test.ts b/lib/server/modules/ha/__tests__/dataset-stream.test.ts
+new file mode 100644
+index 0000000..18927f6
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/dataset-stream.test.ts
+@@ -0,0 +1,75 @@
++import { randomUUID, createHash } from "node:crypto";
++import { mkdtemp, readFile, rm, mkdir, rename, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { Readable } from "node:stream";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { ReplicaManifest, type ManifestScope, type ManifestEntry } from "../replica-manifest";
++import { receiveDataset, type DatasetOffer } from "../dataset-stream";
++import { inspectManagedRoot } from "../storage-measure";
++import { ReplicationBudget } from "../resource-budget";
++
++let root: string, target: string;
++const meta = { mode: 0o700, uid: 0, gid: 0, mtimeNs: "0" };
++const content = Buffer.from("sample");
++const scope: ManifestScope = { version: 1, clusterId: randomUUID(), sourceNodeId: randomUUID(), targetNodeId: randomUUID(),
++  generation: 1, checkpointId: randomUUID(), previousCheckpointDigest: null, planDigest: "f".repeat(64), datasetId: "files" };
++const entries: ManifestEntry[] = [
++  { ...meta, path: "", kind: "directory" },
++  { ...meta, path: "file", kind: "file", bytes: content.length, sha256: createHash("sha256").update(content).digest("hex") },
++];
++const builder = new ReplicaManifest(scope);
++for (const entry of entries) builder.append(entry);
++const offer: DatasetOffer = { scope, summary: builder.finish(), maxSpoolBytes: 1024 * 1024 };
++function frame(entry: unknown) {
++  const record = Buffer.from(JSON.stringify(entry));
++  const len = Buffer.alloc(4); len.writeUInt32BE(record.length);
++  return Buffer.concat([len, record]);
++}
++const frames = () => [frame(entries[0]), frame(entries[1]), content, Buffer.alloc(4)];
++beforeEach(async () => { root = await mkdtemp(join(tmpdir(), "homeio-ha-dataset-")); target = join(root, "stage"); await mkdir(target, { mode: 0o700 }); });
++afterEach(async () => { await rm(root, { recursive: true, force: true }); });
++async function receive(chunks: Buffer[], dir = awaitRoot(), override = offer) {
++  const signal = new AbortController().signal;
++  const directory = await dir;
++  return new ReplicationBudget(128 * 1024 * 1024).run(signal, async () => {}, gate =>
++    receiveDataset({ stream: Readable.from(chunks), directory, offer: override, gate, signal }));
++}
++function awaitRoot() { return inspectManagedRoot(target); }
++
++describe("HA bounded dataset frame receiver", () => {
++  it("handles frame fragmentation and refuses trailing data, truncated data and wrong hashes", async () => {
++    const cases = [
++      [...frames(), Buffer.from("trailing")],
++      frames().slice(0, 3),
++      [frame(entries[0]), frame(entries[1]), Buffer.from("broken"), Buffer.alloc(4)],
++    ];
++    for (const chunks of cases) {
++      await expect(receive(chunks)).rejects.toThrow();
++      await expect(readFile(join(target, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++      await rm(target, { recursive: true }); await mkdir(target, { mode: 0o700 });
++    }
++    const bytes = Buffer.concat(frames());
++    const fragmented = [...bytes].map(byte => Buffer.from([byte]));
++    expect(await receive(fragmented)).toEqual(offer.summary);
++  });
++
++  it("rejects claimed sizes beyond the authorized manifest and oversized metadata", async () => {
++    const oversized = Buffer.alloc(4); oversized.writeUInt32BE(16 * 1024 + 1);
++    await expect(receive([oversized])).rejects.toThrow();
++    await expect(receive([frame(entries[0]), frame({ ...entries[1], bytes: 10_000_000 })])).rejects.toThrow();
++    await expect(readFile(join(target, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++
++  it("never overwrites another attempt or writes to a replaced directory", async () => {
++    await writeFile(join(target, "existing"), "untouched");
++    await expect(receive(frames())).rejects.toThrow();
++    expect(await readFile(join(target, "existing"), "utf8")).toBe("untouched");
++    const original = awaitRoot();
++    await original;
++    await rename(target, join(root, "old"));
++    await mkdir(target, { mode: 0o700 });
++    await expect(receive(frames(), original)).rejects.toThrow();
++    await expect(readFile(join(target, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/replica-transport.test.ts b/lib/server/modules/ha/__tests__/replica-transport.test.ts
+new file mode 100644
+index 0000000..90f65fb
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/replica-transport.test.ts
+@@ -0,0 +1,124 @@
++import { randomUUID } from "node:crypto";
++import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
++import { createServer } from "node:net";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
++import { NodeIdentityStore, inspectPeerCertificate, type NodeIdentity, type PeerCertificate } from "../node-identity";
++import { markerForState } from "../enrollment-marker";
++import { type ClusterState, parseClusterState } from "../state";
++import { type OperationalStatusContext } from "../operational-status";
++import { type ManifestScope } from "../replica-manifest";
++import { assembleCheckpointSet } from "../checkpoint-set";
++import { createCheckpointReceipt } from "../checkpoint-receipt";
++import { type DatasetOffer } from "../dataset-stream";
++import { startReplicaDatasetListener, fetchReplicaDataset } from "../replica-transport";
++import { inspectManagedRoot } from "../storage-measure";
++import { consumeSourceInventory } from "../source-inventory";
++import { runHaInventory } from "@/lib/server/platform/ha-inventory";
++import { ReplicationBudget } from "../resource-budget";
++
++let certRoot: string, root: string, a: NodeIdentity, b: NodeIdentity;
++let primary: ClusterState, standby: ClusterState;
++let primaryTrust: PeerCertificate[], standbyTrust: PeerCertificate[];
++let source: OperationalStatusContext, target: OperationalStatusContext;
++type Root = Awaited<ReturnType<typeof inspectManagedRoot>>;
++let src: Root, spool: Root, dst: Root, offer: DatasetOffer;
++let close: (() => Promise<void>) | undefined;
++const data = Buffer.alloc(600 * 1024, 7);
++const signal = () => new AbortController().signal;
++const budget = () => new ReplicationBudget(128 * 1024 * 1024);
++const limits = { entries: 100, spoolBytes: 1024 * 1024, bytesPerSecond: 128 * 1024 * 1024, children: 100, reserveBytes: 0 };
++const expected = { planDigest: "b".repeat(64), previousCheckpointDigest: null };
++
++async function port() {
++  const server = createServer();
++  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
++  const address = server.address();
++  if (!address || typeof address === "string") throw new Error("test socket");
++  await new Promise<void>(resolve => server.close(() => resolve()));
++  return address.port;
++}
++beforeAll(async () => {
++  certRoot = await mkdtemp(join(tmpdir(), "homeio-ha-transport-certs-"));
++  a = await new NodeIdentityStore(join(certRoot, "a")).initialize(randomUUID());
++  b = await new NodeIdentityStore(join(certRoot, "b")).initialize(randomUUID());
++});
++afterAll(async () => { await rm(certRoot, { recursive: true, force: true }); });
++beforeEach(async () => {
++  close = undefined;
++  root = await mkdtemp(join(tmpdir(), "homeio-ha-transport-"));
++  for (const dir of ["src", "manifest", "target"]) await mkdir(join(root, dir), { mode: 0o700 });
++  await mkdir(join(root, "src", "nested"));
++  await writeFile(join(root, "src", "nested", "data"), data);
++  await writeFile(join(root, "src", "empty"), "");
++  src = await inspectManagedRoot(join(root, "src"));
++  spool = await inspectManagedRoot(join(root, "manifest"));
++  dst = await inspectManagedRoot(join(root, "target"));
++  const membership = { clusterId: randomUUID(), generation: 2, primaryNodeId: a.nodeId, members: [a.nodeId, b.nodeId] };
++  primary = parseClusterState({ version: 1, nodeId: a.nodeId, revision: 1, role: "primary", membership, operation: null });
++  standby = parseClusterState({ ...primary, nodeId: b.nodeId, role: "standby" });
++  primaryTrust = [inspectPeerCertificate(b.certificate, b.nodeId)];
++  standbyTrust = [inspectPeerCertificate(a.certificate, a.nodeId)];
++  source = { local: a, pairing: { activeTrust: async () => primaryTrust }, loadState: async () => primary, loadMarker: async () => markerForState(primary) };
++  target = { local: b, pairing: { activeTrust: async () => standbyTrust }, loadState: async () => standby, loadMarker: async () => markerForState(standby) };
++  const scope: ManifestScope = { version: 1, clusterId: membership.clusterId, generation: 2, sourceNodeId: a.nodeId, targetNodeId: b.nodeId,
++    checkpointId: randomUUID(), ...expected, datasetId: "files" };
++  await runHaInventory(src, spool, limits, signal());
++  const summary = await consumeSourceInventory({ spool, scope, signal: signal(), maxSpoolBytes: limits.spoolBytes });
++  offer = { scope, summary, maxSpoolBytes: limits.spoolBytes };
++});
++afterEach(async () => { await close?.(); await rm(root, { recursive: true, force: true }); });
++
++async function setup() {
++  const { datasetId: _dataset, ...scope } = offer.scope;
++  // Second synthetic manifest represents a separately validated DB dump in
++  // the receipt. This transport test does not exercise actual PostgreSQL.
++  const db = { scope: { ...scope, datasetId: "db" }, summary: {
++    digest: "c".repeat(64), entries: 2, files: 1, bytes: 16, largestFile: 16,
++  } };
++  const set = assembleCheckpointSet({ scope, homeioDatabaseDatasetId: "db", expectedDatasets: [
++    { datasetId: "files", kind: "files", consistency: "quiesced" },
++    { datasetId: "db", kind: "database-checkpoint", consistency: "logical-dump" },
++  ], manifests: [{ scope: offer.scope, summary: offer.summary }, db] });
++  const receipt = await createCheckpointReceipt(source, set, expected.planDigest);
++  const endpoint = { host: "127.0.0.1", port: await port() };
++  close = (await startReplicaDatasetListener({ ...source, endpoint, root: src, spool, offer, budget: budget(), signal: signal() })).close;
++  return { ...target, endpoint, directory: dst, offer, budget: budget(), receipt, expected, signal: signal(), checkCapacity: async () => {} };
++}
++
++describe("HA private authenticated dataset transport", () => {
++  it("moves real source bytes and a canonical manifest over pinned mTLS", async () => {
++    const options = await setup();
++    expect(await fetchReplicaDataset(options)).toEqual(offer.summary);
++    const actual = await consumeSourceInventory({ spool: dst, scope: offer.scope, maxSpoolBytes: offer.maxSpoolBytes, signal: signal(),
++      onEntry: async (entry, descriptor) => {
++        if (!descriptor) return;
++        expect(await readFile(join(dst.path, "file-" + descriptor.id))).toEqual(entry.path === "empty" ? Buffer.alloc(0) : data);
++      },
++    });
++    expect(actual).toEqual(offer.summary);
++  });
++
++  it("rejects revoked target trust and never publishes a target manifest", async () => {
++    const options = await setup();
++    primaryTrust = [];
++    await expect(fetchReplicaDataset(options)).rejects.toMatchObject({ code: "conflict" });
++    await expect(readFile(join(dst.path, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++
++  it("rejects an altered offer, receipt plan or changed source", async () => {
++    const options = await setup();
++    await expect(fetchReplicaDataset({ ...options, offer: { ...offer, maxSpoolBytes: offer.maxSpoolBytes - 1 } })).rejects.toThrow();
++    await expect(fetchReplicaDataset({ ...options, expected: { ...expected, planDigest: "a".repeat(64) } })).rejects.toThrow();
++    await writeFile(join(src.path, "nested", "data"), "changed");
++    await expect(fetchReplicaDataset(options)).rejects.toThrow();
++    await expect(readFile(join(dst.path, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++
++  it("fails without publishing when the receiver capacity gate rejects", async () => {
++    const options = await setup();
++    await expect(fetchReplicaDataset({ ...options, checkCapacity: async () => { throw new Error("space"); } })).rejects.toThrow();
++    await expect(readFile(join(dst.path, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++});
+diff --git a/lib/server/modules/ha/dataset-stream.ts b/lib/server/modules/ha/dataset-stream.ts
+new file mode 100644
+index 0000000..3fe5b80
+--- /dev/null
++++ b/lib/server/modules/ha/dataset-stream.ts
+@@ -0,0 +1,199 @@
++import "server-only";
++
++import { constants } from "node:fs";
++import { link, open, opendir, readFile, unlink, type FileHandle } from "node:fs/promises";
++import { randomUUID } from "node:crypto";
++import { type Readable } from "node:stream";
++import { z } from "zod";
++import { ReplicaManifest, parseManifestEntry, manifestScopeSchema, type ManifestScope, type ManifestSummary } from "./replica-manifest";
++import { consumeSourceInventory, recheckInventoryRoot } from "./source-inventory";
++import { withSourceFile } from "./source-file";
++import { stageVerifiedFile } from "./verified-file";
++import { HA_CHUNK_BYTES, type ChunkGate } from "./resource-budget";
++import { type inspectManagedRoot, openManagedDirectory } from "./storage-measure";
++import { ClusterStateError } from "./state";
++
++const MAX_RECORD = 16 * 1024;
++const MAX_SPOOL = 256 * 1024 * 1024;
++type Root = Awaited<ReturnType<typeof inspectManagedRoot>>;
++const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
++const summarySchema = z.strictObject({
++  digest: z.string().regex(/^[a-f0-9]{64}$/), entries: count.min(1).max(10_000_000),
++  files: count, bytes: count, largestFile: count,
++}).refine(s => s.files < s.entries && s.largestFile <= s.bytes &&
++  BigInt(s.bytes) <= BigInt(s.files) * BigInt(s.largestFile));
++
++export type DatasetOffer = { scope: ManifestScope; summary: ManifestSummary; maxSpoolBytes: number };
++export function validateDatasetOffer(input: DatasetOffer): DatasetOffer {
++  const result = z.strictObject({ scope: manifestScopeSchema, summary: summarySchema,
++    maxSpoolBytes: z.number().int().min(1).max(MAX_SPOOL) }).safeParse(input);
++  if (!result.success) throw new ClusterStateError("invalid");
++  return result.data;
++}
++
++function assertSummary(actual: ManifestSummary, expected: ManifestSummary) {
++  if (actual.digest !== expected.digest || actual.entries !== expected.entries ||
++      actual.files !== expected.files || actual.bytes !== expected.bytes ||
++      actual.largestFile !== expected.largestFile) throw new ClusterStateError("conflict");
++}
++
++function frame(record: Buffer) {
++  if (!record.length || record.length > MAX_RECORD) throw new ClusterStateError("invalid");
++  const size = Buffer.alloc(4);
++  size.writeUInt32BE(record.length);
++  return Buffer.concat([size, record]);
++}
++
++/** Sequential framed source: each bounded manifest record followed by exactly
++ * that object's raw bytes. Only a complete matching manifest emits EOF.
++ * Writer awaits real backpressure; source is an approved quiesced snapshot.
++ */
++export async function sendDataset(options: {
++  root: Root; spool: Root; offer: DatasetOffer; gate: ChunkGate; signal: AbortSignal;
++  write: (bytes: Buffer, signal: AbortSignal) => Promise<void>;
++}) {
++  const { root, spool, gate, signal, write } = options;
++  const offer = validateDatasetOffer(options.offer);
++  await recheckInventoryRoot(root);
++  const summary = await consumeSourceInventory({ spool, scope: offer.scope, signal,
++    maxSpoolBytes: offer.maxSpoolBytes,
++    onEntry: async (entry, descriptor) => {
++      const data = frame(Buffer.from(JSON.stringify(entry), "utf8"));
++      await gate.chunk(data.length, chunkSignal => write(data, chunkSignal));
++      if (!descriptor || entry.kind !== "file") return;
++      await withSourceFile({ root, entry, expected: descriptor, signal }, async read => {
++        for (let offset = 0; offset < descriptor.bytes;) {
++          const length = Math.min(HA_CHUNK_BYTES, descriptor.bytes - offset);
++          await gate.chunk(length, async chunkSignal => write(await read(offset, length, chunkSignal), chunkSignal));
++          offset += length;
++        }
++      });
++    },
++  });
++  assertSummary(summary, offer.summary);
++  await recheckInventoryRoot(root);
++  await gate.chunk(4, chunkSignal => write(Buffer.alloc(4), chunkSignal));
++  signal.throwIfAborted();
++  return summary;
++}
++
++/** Exact-length consumption of Node socket chunks, one bounded read at a
++ * time. No buffering of whole files or unbounded network frames. */
++class ExactReader {
++  private chunk: Buffer = Buffer.alloc(0);
++  private offset = 0;
++  private readonly iterator: AsyncIterator<unknown>;
++  constructor(stream: Readable) { this.iterator = stream[Symbol.asyncIterator](); }
++
++  private async next(signal: AbortSignal) {
++    signal.throwIfAborted();
++    const result = await this.iterator.next();
++    signal.throwIfAborted();
++    if (result.done) return false;
++    if (!Buffer.isBuffer(result.value) || !result.value.length || result.value.length > HA_CHUNK_BYTES) {
++      throw new ClusterStateError("invalid");
++    }
++    this.chunk = result.value;
++    this.offset = 0;
++    return true;
++  }
++
++  async read(length: number, signal: AbortSignal): Promise<Buffer> {
++    if (!Number.isSafeInteger(length) || length < 1 || length > HA_CHUNK_BYTES) throw new ClusterStateError("invalid");
++    const value = Buffer.alloc(length);
++    let written = 0;
++    while (written < length) {
++      if (this.offset === this.chunk.length && !await this.next(signal)) throw new ClusterStateError("conflict");
++      const n = Math.min(length - written, this.chunk.length - this.offset);
++      this.chunk.copy(value, written, this.offset, this.offset + n);
++      this.offset += n;
++      written += n;
++    }
++    return value;
++  }
++
++  async end(signal: AbortSignal) {
++    if (this.offset !== this.chunk.length || await this.next(signal)) throw new ClusterStateError("conflict");
++  }
++}
++
++/** Ingest actual bytes into private checkpoint staging only. The caller's
++ * offer and scope are bound to an admitted checkpoint; a dataset result is
++ * not a complete/signed checkpoint or a database restore authorization.
++ * Manifest is retained for later metadata restoration and revalidation.
++ */
++export async function receiveDataset(options: {
++  stream: Readable; directory: Root; offer: DatasetOffer; gate: ChunkGate; signal: AbortSignal;
++}) {
++  const { stream, directory, gate, signal } = options;
++  const offer = validateDatasetOffer(options.offer);
++  await recheckInventoryRoot(directory);
++  const anchor = await openManagedDirectory(directory.path);
++  const folder = `/proc/self/fd/${anchor.fd}`;
++  const temp = `${folder}/.manifest-${randomUUID()}.part`;
++  let file: FileHandle | undefined;
++  let created = false;
++  try {
++    const rootStat = await anchor.stat({ bigint: true });
++    const mount = /^mnt_id:\s*(\d+)/m.exec(await readFile(`/proc/self/fdinfo/${anchor.fd}`, "utf8"))?.[1];
++    if (mount !== directory.mountId || rootStat.ino.toString() !== directory.inode || (rootStat.mode & 0o077n) ||
++        (process.getuid && rootStat.uid !== BigInt(process.getuid()))) throw new ClusterStateError("unsafe-path");
++    // A failed attempt may leave verified objects. Never silently mix them
++    // with a new attempt: recovery needs a separate explicit journal path.
++    const entries = await opendir(folder);
++    try { if (await entries.read()) throw new ClusterStateError("conflict"); }
++    finally { await entries.close(); }
++    file = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
++    created = true;
++    const summary = await receiveEntries(new ExactReader(stream), file, directory, offer, gate, signal);
++    await file.sync();
++    await recheckInventoryRoot(directory);
++    signal.throwIfAborted();
++    await link(temp, `${folder}/manifest.ndjson`);
++    await unlink(temp);
++    created = false;
++    await anchor.sync();
++    await recheckInventoryRoot(directory);
++    signal.throwIfAborted();
++    return summary;
++  } finally {
++    try {
++      await file?.close();
++      if (created) await unlink(temp);
++    } finally { await anchor.close(); }
++  }
++}
++
++async function receiveEntries(reader: ExactReader, file: FileHandle, directory: Root,
++  offer: DatasetOffer, gate: ChunkGate, signal: AbortSignal) {
++  const builder = new ReplicaManifest(offer.scope, offer.summary.entries);
++  let spoolBytes = 0, bytes = 0, files = 0;
++  for (;;) {
++    const length = (await gate.chunk(4, s => reader.read(4, s))).readUInt32BE();
++    if (!length) break;
++    if (length > MAX_RECORD || spoolBytes + length + 1 > offer.maxSpoolBytes) throw new ClusterStateError("conflict");
++    const record = await gate.chunk(length, s => reader.read(length, s));
++    let raw: unknown;
++    try { raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(record)); }
++    catch { throw new ClusterStateError("invalid"); }
++    const entry = parseManifestEntry(raw);
++    const descriptor = builder.append(entry);
++    const line = Buffer.from(JSON.stringify(entry) + "\n", "utf8");
++    spoolBytes += line.length;
++    if (spoolBytes > offer.maxSpoolBytes) throw new ClusterStateError("invalid");
++    if (descriptor) {
++      bytes += descriptor.bytes;
++      files++;
++      if (!Number.isSafeInteger(bytes) || bytes > offer.summary.bytes ||
++          files > offer.summary.files || descriptor.bytes > offer.summary.largestFile) throw new ClusterStateError("conflict");
++      await stageVerifiedFile({ directory: directory.path, directoryIdentity: directory, expected: descriptor, gate, signal,
++        readChunk: (_offset, n, s) => reader.read(n, s),
++      });
++    }
++    await file.writeFile(line);
++  }
++  await reader.end(signal);
++  const summary = builder.finish();
++  assertSummary(summary, offer.summary);
++  return summary;
++}
+diff --git a/lib/server/modules/ha/replica-transport.ts b/lib/server/modules/ha/replica-transport.ts
+new file mode 100644
+index 0000000..7f33303
+--- /dev/null
++++ b/lib/server/modules/ha/replica-transport.ts
+@@ -0,0 +1,206 @@
++import "server-only";
++
++import { createHash } from "node:crypto";
++import { createServer, Agent, request } from "node:https";
++import type { IncomingMessage, ServerResponse } from "node:http";
++import type { Duplex } from "node:stream";
++import type { TLSSocket } from "node:tls";
++import { type DatasetOffer, validateDatasetOffer, sendDataset, receiveDataset } from "./dataset-stream";
++import { type CheckpointReceipt, verifyCheckpointReceipt } from "./checkpoint-receipt";
++import { readOperationalContext, type OperationalStatusContext } from "./operational-status";
++import { authenticatedPeer, peerClientOptions, peerServerOptions } from "./peer-tls";
++import { assertLocalPrivateEndpoint, parsePrivateEndpoint, type PrivateEndpoint } from "./private-endpoint";
++import type { ReplicationBudget } from "./resource-budget";
++import { type inspectManagedRoot } from "./storage-measure";
++import { ClusterStateError } from "./state";
++
++type Root = Awaited<ReturnType<typeof inspectManagedRoot>>;
++type Context = Awaited<ReturnType<typeof readOperationalContext>>;
++const CONTENT_TYPE = "application/vnd.homeio.ha-dataset.v1";
++const IDLE_MS = 30_000;
++const MAX_MS = 12 * 60 * 60_000;
++function reject(): never { throw new ClusterStateError("conflict"); }
++
++function offerPath(offer: DatasetOffer) {
++  return "/ha/v1/dataset/" + createHash("sha256").update(JSON.stringify(offer)).digest("hex");
++}
++
++function checkScope(context: Context, offer: DatasetOffer, source: boolean) {
++  const { state, trust } = context;
++  const { scope } = offer;
++  const local = source ? scope.sourceNodeId : scope.targetNodeId;
++  const remote = source ? scope.targetNodeId : scope.sourceNodeId;
++  if (state.nodeId !== local || state.role !== (source ? "primary" : "standby") || state.operation ||
++      state.membership.clusterId !== scope.clusterId || state.membership.generation !== scope.generation ||
++      state.membership.primaryNodeId !== scope.sourceNodeId || !state.membership.members.includes(remote)) reject();
++  const peers = trust.filter(peer => peer.nodeId === remote);
++  if (peers.length !== 1) reject();
++  return peers[0];
++}
++
++async function reauthorize(options: OperationalStatusContext, offer: DatasetOffer, initial: Context, source: boolean) {
++  const fresh = await readOperationalContext(options);
++  const peer = checkScope(fresh, offer, source);
++  const original = checkScope(initial, offer, source);
++  if (JSON.stringify(fresh.state) !== JSON.stringify(initial.state) || peer.pin !== original.pin) reject();
++  return fresh;
++}
++
++function denied(res: ServerResponse, code = 409) {
++  if (res.destroyed || res.writableEnded) return;
++  if (res.headersSent) { res.destroy(); return; }
++  res.writeHead(code, { "Content-Length": 0, "Cache-Control": "no-store", Connection: "close" });
++  res.end();
++}
++
++/** Explicit, read-only, single-dataset private mTLS source. No remote path
++ * parameters, generic RPC, implicit activation, or workload mutation. Only
++ * a locally approved source/spool/offer and current target may participate.
++ * The coordinator holds the source quiescence and durable operation guard.
++ */
++export async function startReplicaDatasetListener(options: OperationalStatusContext & {
++  endpoint: PrivateEndpoint; root: Root; spool: Root; offer: DatasetOffer;
++  budget: ReplicationBudget; signal: AbortSignal;
++}) {
++  const endpoint = assertLocalPrivateEndpoint(options.endpoint);
++  const offer = validateDatasetOffer(options.offer);
++  const initial = await readOperationalContext(options);
++  const intended = checkScope(initial, offer, true);
++  options.signal.throwIfAborted();
++  const sockets = new Set<Duplex>();
++  const controller = new AbortController();
++  const signal = AbortSignal.any([options.signal, controller.signal, AbortSignal.timeout(MAX_MS)]);
++  let active: Promise<void> | undefined;
++  let closing: Promise<void> | undefined;
++  const server = createServer({
++    ...peerServerOptions(options.local, [intended]), maxHeaderSize: 4096,
++    handshakeTimeout: 5000, headersTimeout: 5000, requestTimeout: IDLE_MS,
++    connectionsCheckingInterval: 1000, keepAliveTimeout: 1000,
++  }, (req, res) => {
++    if (req.method !== "GET" || req.url !== offerPath(offer) ||
++        req.headers["content-length"] !== undefined || req.headers["transfer-encoding"] !== undefined) {
++      denied(res, 404); return;
++    }
++    if (active || signal.aborted) { denied(res, 429); return; }
++    const operation = serveDataset(req, res, options, offer, initial, signal);
++    active = operation;
++    void operation.then(() => { if (active === operation) active = undefined; }, () => { if (active === operation) active = undefined; res.destroy(); });
++  });
++  server.maxConnections = 4;
++  server.maxHeadersCount = 12;
++  server.maxRequestsPerSocket = 1;
++  server.setTimeout(IDLE_MS, socket => socket.destroy());
++  server.on("connection", socket => { sockets.add(socket); socket.once("close", () => sockets.delete(socket)); });
++  server.on("clientError", (_error, socket) => socket.destroy());
++  server.on("checkContinue", (_req, res) => denied(res, 417));
++  server.on("upgrade", (_req, socket) => socket.destroy());
++  server.on("connect", (_req, socket) => socket.destroy());
++
++  function close(): Promise<void> {
++    if (!closing) {
++      signal.removeEventListener("abort", abort);
++      controller.abort();
++      closing = (async () => {
++        await new Promise<void>(resolve => {
++          server.close(() => resolve());
++          for (const socket of sockets) socket.destroy();
++        });
++        await active;
++      })();
++    }
++    return closing;
++  }
++  const abort = () => { void close(); };
++  try {
++    await new Promise<void>((resolve, rejectListen) => {
++      const failed = () => rejectListen(new ClusterStateError("conflict"));
++      server.once("error", failed);
++      server.listen(endpoint.port, endpoint.host, () => { server.removeListener("error", failed); resolve(); });
++    });
++    server.on("error", abort);
++    signal.addEventListener("abort", abort, { once: true });
++    if (signal.aborted) { await close(); reject(); }
++    return { close };
++  } catch {
++    await close();
++    reject();
++  }
++}
++
++async function serveDataset(req: IncomingMessage, res: ServerResponse,
++  options: OperationalStatusContext & { root: Root; spool: Root; budget: ReplicationBudget },
++  offer: DatasetOffer, initial: Context, parent: AbortSignal): Promise<void> {
++  const stopped = new AbortController();
++  const signal = AbortSignal.any([parent, stopped.signal]);
++  const stop = () => stopped.abort();
++  const destroy = () => res.destroy();
++  res.once("close", stop);
++  res.once("error", stop);
++  parent.addEventListener("abort", destroy, { once: true });
++  const check = async () => {
++    signal.throwIfAborted();
++    const fresh = await reauthorize(options, offer, initial, true);
++    if (authenticatedPeer(req.socket as TLSSocket, fresh.trust).nodeId !== offer.scope.targetNodeId) reject();
++  };
++  try {
++    await check();
++    res.writeHead(200, { "Content-Type": CONTENT_TYPE, "Cache-Control": "no-store", Connection: "close" });
++    await options.budget.run(signal, check, gate => sendDataset({
++      root: options.root, spool: options.spool, offer, gate, signal,
++      write: (bytes, s) => new Promise<void>((resolve, rejectWrite) => {
++        if (s.aborted || res.destroyed) { rejectWrite(new ClusterStateError("conflict")); return; }
++        res.write(bytes, error => error ? rejectWrite(error) : resolve());
++      }),
++    }));
++    await check();
++    res.end();
++  } catch { denied(res); }
++  finally { parent.removeEventListener("abort", destroy); }
++}
++
++/** Receive a specific locally admitted dataset over pinned mTLS. Signed receipt
++ * must be checked before opening the connection; all manifests must still be
++ * assembled into its exact checkpoint set and the DB independently verified.
++ * Never takes a peer DSN, peer path or direct production target.
++ */
++export async function fetchReplicaDataset(options: OperationalStatusContext & {
++  endpoint: PrivateEndpoint; directory: Root; offer: DatasetOffer; budget: ReplicationBudget;
++  receipt: CheckpointReceipt; expected: Parameters<typeof verifyCheckpointReceipt>[2];
++  checkCapacity: (signal: AbortSignal) => Promise<void>; signal: AbortSignal;
++}) {
++  const offer = validateDatasetOffer(options.offer);
++  const { set } = await verifyCheckpointReceipt(options, options.receipt, options.expected);
++  const { datasetId: _datasetId, ...scope } = offer.scope;
++  if (JSON.stringify(scope) !== JSON.stringify(set.scope) || offer.summary.entries > set.entries ||
++      offer.summary.files > set.files || offer.summary.bytes > set.bytes || offer.summary.largestFile > set.largestFile) reject();
++  const endpoint = parsePrivateEndpoint(options.endpoint);
++  const initial = await readOperationalContext(options);
++  const primary = checkScope(initial, offer, false);
++  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(MAX_MS)]);
++  signal.throwIfAborted();
++  const agent = new Agent({ keepAlive: false, maxSockets: 1 });
++  let response: IncomingMessage | undefined;
++  try {
++    response = await new Promise<IncomingMessage>((resolve, rejectRequest) => {
++      const req = request({
++        ...peerClientOptions(options.local, primary), host: endpoint.host, port: endpoint.port,
++        method: "GET", path: offerPath(offer), agent, signal, maxHeaderSize: 4096,
++        headers: { Connection: "close" },
++      }, res => { res.on("error", () => undefined); resolve(res); });
++      req.once("error", rejectRequest);
++      req.setTimeout(IDLE_MS, () => req.destroy(new ClusterStateError("conflict")));
++      req.end();
++    });
++    if (response.statusCode !== 200 || response.headers["content-type"] !== CONTENT_TYPE ||
++        response.headers["content-encoding"] !== undefined) reject();
++    const stream = response;
++    const result = await options.budget.run(signal, async s => {
++      await reauthorize(options, offer, initial, false);
++      await options.checkCapacity(s);
++    }, gate => receiveDataset({ stream, directory: options.directory, offer, gate, signal }));
++    await reauthorize(options, offer, initial, false);
++    signal.throwIfAborted();
++    return result;
++  } catch { reject(); }
++  finally { response?.destroy(); agent.destroy(); }
++}
+diff --git a/lib/server/modules/ha/source-file.ts b/lib/server/modules/ha/source-file.ts
+index 5e26594..4c1b937 100644
+--- a/lib/server/modules/ha/source-file.ts
++++ b/lib/server/modules/ha/source-file.ts
+@@ -68,36 +68,38 @@ function sameFile(before: BigIntStats, after: BigIntStats, entry: FileEntry) {
+   }
+ }
+ 
+-/** Stage a locally inventoried object from a quiesced, approved dataset.
+- * The manifest entry and descriptor must come from the same local validated
+- * manifest callback, not a peer-controlled pathname. Staging is private and
+- * incomplete until the whole dataset/checkpoint is independently verified.
+- */
+-export async function stageSourceFile(options: {
+-  root: Root; entry: FileEntry; expected: ReplicaFileDescriptor; directory: string;
+-  gate: ChunkGate; signal: AbortSignal;
+-}) {
+-  const { root, entry, expected, directory, gate, signal } = options;
++type SourceReader = (offset: number, length: number, signal: AbortSignal) => Promise<Buffer>;
++
++/** Call only with a locally inventoried regular file on a quiesced, approved
++ * source root. Hold an inert/no-follow descriptor, verify metadata before and
++ * after reads, and recheck path identity before returning success. */
++export async function withSourceFile<T>(options: {
++  root: Root; entry: FileEntry; expected: ReplicaFileDescriptor; signal: AbortSignal;
++}, consume: (read: SourceReader) => Promise<T>): Promise<T> {
++  const { root, entry, expected, signal } = options;
+   signal.throwIfAborted();
+   if (entry.bytes !== expected.bytes || entry.sha256 !== expected.sha256) throw new ClusterStateError("invalid");
+   const file = await openSource(root, entry);
+   try {
+     const before = await file.stat({ bigint: true });
+     assertMetadata(before, entry);
+-    const result = await stageVerifiedFile({ directory, expected, gate, signal,
+-      readChunk: async (offset, length, chunkSignal) => {
+-        if (length > HA_CHUNK_BYTES || offset < 0 || offset + length > entry.bytes) throw new ClusterStateError("invalid");
+-        const buffer = Buffer.alloc(length);
+-        for (let read = 0; read < length;) {
+-          chunkSignal.throwIfAborted();
+-          const { bytesRead } = await file.read(buffer, read, length - read, offset + read);
+-          if (!bytesRead) throw new ClusterStateError("conflict");
+-          read += bytesRead;
+-        }
+-        sameFile(before, await file.stat({ bigint: true }), entry);
+-        return buffer;
+-      },
++    let offsetRead = 0;
++    const result = await consume(async (offset, length, chunkSignal) => {
++      if (!Number.isSafeInteger(length) || length < 1 || length > HA_CHUNK_BYTES ||
++          offset !== offsetRead || offset + length > entry.bytes) throw new ClusterStateError("invalid");
++      signal.throwIfAborted();
++      const buffer = Buffer.alloc(length);
++      for (let read = 0; read < length;) {
++        chunkSignal.throwIfAborted();
++        const { bytesRead } = await file.read(buffer, read, length - read, offset + read);
++        if (!bytesRead) throw new ClusterStateError("conflict");
++        read += bytesRead;
++      }
++      sameFile(before, await file.stat({ bigint: true }), entry);
++      offsetRead += length;
++      return buffer;
+     });
++    if (offsetRead !== entry.bytes) throw new ClusterStateError("conflict");
+     sameFile(before, await file.stat({ bigint: true }), entry);
+     const atPath = await openSource(root, entry);
+     try { sameFile(before, await atPath.stat({ bigint: true }), entry); }
+@@ -107,3 +109,15 @@ export async function stageSourceFile(options: {
+     return result;
+   } finally { await file.close(); }
+ }
++
++/** Stage a locally inventoried object. Never activate a workload or grant
++ * ownership based on a successful object-level transfer. */
++export async function stageSourceFile(options: {
++  root: Root; entry: FileEntry; expected: ReplicaFileDescriptor; directory: string;
++  gate: ChunkGate; signal: AbortSignal;
++}) {
++  return withSourceFile(options, readChunk => stageVerifiedFile({
++    directory: options.directory, expected: options.expected, gate: options.gate,
++    signal: options.signal, readChunk,
++  }));
++}
+diff --git a/lib/server/modules/ha/verified-file.ts b/lib/server/modules/ha/verified-file.ts
+index 2ed3420..57d035e 100644
+--- a/lib/server/modules/ha/verified-file.ts
++++ b/lib/server/modules/ha/verified-file.ts
+@@ -2,7 +2,7 @@ import "server-only";
+ 
+ import { createHash, randomUUID } from "node:crypto";
+ import { constants } from "node:fs";
+-import { link, lstat, open, unlink, type FileHandle } from "node:fs/promises";
++import { link, lstat, open, readFile, unlink, type FileHandle } from "node:fs/promises";
+ import { z } from "zod";
+ import { openManagedDirectory } from "./storage-measure";
+ import { HA_CHUNK_BYTES, type ChunkGate } from "./resource-budget";
+@@ -32,13 +32,19 @@ function parseDescriptor(value: unknown): ReplicaFileDescriptor {
+   return parsed.data;
+ }
+ 
+-async function privateDirectory(path: string): Promise<FileHandle> {
++type DirectoryIdentity = { inode: string; mountId: string };
++async function privateDirectory(path: string, expected?: DirectoryIdentity): Promise<FileHandle> {
+   const directory = await openManagedDirectory(path);
+   try {
+     const stat = await directory.stat();
+     if ((stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) {
+       throw new ClusterStateError("unsafe-path");
+     }
++    if (expected) {
++      const big = await directory.stat({ bigint: true });
++      const mount = /^mnt_id:\s*(\d+)/m.exec(await readFile(`/proc/self/fdinfo/${directory.fd}`, "utf8"))?.[1];
++      if (big.ino.toString() !== expected.inode || mount !== expected.mountId) throw new ClusterStateError("conflict");
++    }
+     return directory;
+   } catch (error) {
+     await directory.close();
+@@ -68,6 +74,7 @@ function missing(error: unknown) {
+  */
+ export async function stageVerifiedFile(options: {
+   directory: string;
++  directoryIdentity?: DirectoryIdentity;
+   expected: ReplicaFileDescriptor;
+   gate: ChunkGate;
+   readChunk: ReadChunk;
+@@ -75,7 +82,7 @@ export async function stageVerifiedFile(options: {
+ }): Promise<{ id: string; bytes: number; sha256: string }> {
+   const expected = parseDescriptor(options.expected);
+   options.signal.throwIfAborted();
+-  const directory = await privateDirectory(options.directory);
++  const directory = await privateDirectory(options.directory, options.directoryIdentity);
+   const root = `/proc/self/fd/${directory.fd}`;
+   const temporary = `${root}/.ha-${randomUUID()}.part`;
+   const final = `${root}/file-${expected.id}`;
+@@ -133,13 +140,14 @@ export async function stageVerifiedFile(options: {
+  * digest. A stale/corrupt/linked object fails closed for explicit recovery. */
+ export async function verifyStagedFile(options: {
+   directory: string;
++  directoryIdentity?: DirectoryIdentity;
+   expected: ReplicaFileDescriptor;
+   gate: ChunkGate;
+   signal: AbortSignal;
+ }): Promise<ReplicaFileDescriptor> {
+   const expected = parseDescriptor(options.expected);
+   options.signal.throwIfAborted();
+-  const directory = await privateDirectory(options.directory);
++  const directory = await privateDirectory(options.directory, options.directoryIdentity);
+   const location = `/proc/self/fd/${directory.fd}/file-${expected.id}`;
+   let file: FileHandle | undefined;
+   try {
