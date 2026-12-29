@@ -1,0 +1,1061 @@
+diff --git a/docs/HA-PROGRESS.md b/docs/HA-PROGRESS.md
+index 6914f11..65e3ff2 100644
+--- a/docs/HA-PROGRESS.md
++++ b/docs/HA-PROGRESS.md
+@@ -71,3 +71,25 @@ Repository instructions read (AGENTS.md, doc/contributing.md, doc/conventions.md
+ - Reject overlapping/relative state-marker paths and nested paths reached through symlinked parent aliases. Native installer must still provision and protect both trusted directories outside every backup/replication root, and persist HA-enabled evidence independently. A simultaneous whole-host rollback still requires external ownership verification and fencing.
+ - 27/27 focused HA tests passed (4 files), targeted ESLint passed without warnings, full typecheck passed under Node 22.24.0 in the prior session. No added dependencies or runtime activation.
+ - Next gate: normal full precommit check (2 workers, no concurrent build) and prepush build, then publish actual code commit to feature branch. If interrupted, recover latest cumulative Phase 1c patch, NOT both prior patches. Once verified, begin authenticated pairing foundations. No PR or production changes yet.
++
++## Phase 1 — completed gate
++- Normal precommit passed all 2,414 tests across 413 test files and lint-staged; normal prepush script completed production build, typecheck and server build under Node 22.24.0. Direct Git HTTPS push could not authenticate; published the identical verified tree through GitHub connector, fast-forward only, remote commit 968f78bd59a94e0f0c2c2c9191bcecff0466e238. Local checkout synchronized to that exact tree. No runtime activation.
++
++## Phase 2a — secure invitation ledger
++- Added isolated durable provisional enrollment with random 256-bit invitation tokens and challenge, SHA-256 token digest stored only, bounded <=10 minute expiry, versioned Ed25519 proof transcript bound to cluster, primary, generation, primary certificate pin and candidate identity/key. Single-use claim and cancellation are atomic via existing local record store; one outstanding or provisional enrollment at a time (sequential pairing supports additional nodes). No acceptance of membership, no workload role changes, no API or listener.
++- 33/33 focused HA tests (5 files) passed, including 6 new pairing tests for restart/replay, invalid scope/signature/token, concurrent claim, expiry, backwards clock, stale cancellation and missing ledger. Targeted ESLint and full typecheck passed under Node 22.24.0. No added dependencies.
++- Remaining Phase 2: certificate identity persistence and certificate-to-proof binding, real mTLS authorization, durable peer trust/revocation and interrupted provisional reconciliation, then bounded bootstrap route/private networking and explicit admin/preflight authorization. Existing primitive is not safe to expose on its own. Scope changes can intentionally block stale pending invitations; explicit authenticated recovery must reconcile them, not auto-admit. Integration must enforce live primary state, bind certificate identity, rate-limit and never persist or log token. Host-local records must be excluded from backups. No upstream PR or deployment.
++
++## Phase 2b — local certificate identity
++- Added explicit host-local Ed25519 private key and 365-day self-signed leaf certificate generation using the existing native OpenSSL dependency; fixed synthetic per-node DNS SAN, both TLS client/server EKUs, private record and no automatic key regeneration. Certificate must match the signed provisional peer key and node identity. OpenSSL key input uses a temporary 0600 file inside the locked 0700 identity directory, cleaned on normal exit; crash may leave it there, so recovery must reconcile under lock. Fixed actual OpenSSL stdin/socket incompatibility and self-signed non-CA check after failed tests; final focused 37/37 HA tests, targeted ESLint and full typecheck passed. No hardcoded credentials, no new dependency, no runtime endpoints.
++- Certificate renewal/replacement, expiry alerts, durable trust and verified revocation, mutual TLS network tests and authorization remain. TLS SAN is an identity, not a DNS lookup destination. Never expose local private key to UI or logs. Native store provisioning/exclusion from backups remains mandatory.
++
++## Phase 2c — real mutual TLS primitives
++- Actual native Node TLS 1.3 peer client/server options pin explicit enrolled certificate(s), reject arbitrary system CA trust, require client certificate and hostname/pin checks, and check live allowlist against actual peer certificate per operation (including previously established sockets). No listener or endpoint in production; callers must still verify durable trust, membership, generation, role and private network policy on each operation. Refresh listening TLS context and close revoked sockets at runtime; never treat a TLS handshake as complete authorization.
++- Real disposable localhost TLS integration verifies trusted peer, unknown client, missing client certificate, TLS 1.2 rejection, wrong hostname, wrong server certificate, invalid pin, duplicate/empty trust and revocation on an existing connection plus new connections. Final 38/38 focused HA tests (7 files), targeted ESLint and full typecheck passed. No new dependencies.
++- Next: implement durable peer trust journal, authenticated provisional approval/rejection, revocation and credential lifecycle; bind to current cluster state and fail closed during inconsistent records. Then private bootstrap and transport gate; do not expose raw stores via HTTP. Phase 2 is not complete. No upstream PR, production activation, or multi-host validation yet.
++
++## Phase 2d — atomic provisional approval and durable peer trust
++- Combined invitation session, staged/active grants and retired-key tombstones in the same atomic local ledger (unreleased WIP schema). Approval consumes the exact pending proof and binds its certificate; it cannot race successfully with cancellation. Staged trust grants no operational access. Activation requires exactly one candidate addition in the next durable membership generation, verified using the prior member-set digest. Revocation immediately removes access without depending on successful membership removal; retired certificate pins/public keys cannot be re-enrolled and fresh credentials can be explicitly paired after future membership removal. Trust access checks fresh cluster/node binding and membership, generation, certificate validity; no implicit promotion.
++- Bounded to 32 live/provisional peers and 128 total grants+retired entries; reserve retirement capacity at approval so revocation cannot be blocked by the tombstone cap. Existing 64 KiB record limit still enforced. Future explicit tombstone compaction, credential renewal and cluster-wide trust distribution/recovery are outstanding. Ledger is local-only and backup-excluded; simultaneous host-record rollback requires independent fencing. No HTTP routes or automatic admission.
++- 42/42 focused HA tests (8 files) passed, incl. approval cancellation race, durable restart, exact member-set admission, multiple peers, revocation with member present, wrong identity and reused retired key. Targeted ESLint and full typecheck passed. No new dependencies.
+diff --git a/lib/server/modules/ha/__tests__/node-identity.test.ts b/lib/server/modules/ha/__tests__/node-identity.test.ts
+new file mode 100644
+index 0000000..37d5b92
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/node-identity.test.ts
+@@ -0,0 +1,71 @@
++import { randomBytes, randomUUID, sign } from "node:crypto";
++import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { bindPairedCertificate, inspectPeerCertificate, NodeIdentityStore, nodeTlsName } from "../node-identity";
++import { PairingStore, pairingProofPayload } from "../pairing";
++
++let root: string;
++let directory: string;
++let nodeId: string;
++let store: NodeIdentityStore;
++
++beforeEach(async () => {
++  root = await mkdtemp(join(tmpdir(), "homeio-ha-identity-"));
++  directory = join(root, "identity");
++  nodeId = randomUUID();
++  store = new NodeIdentityStore(directory);
++});
++afterEach(async () => { vi.restoreAllMocks(); await rm(root, { recursive: true, force: true }); });
++
++describe("pinned node identity", () => {
++  it("generates distinct local identities, persists them with private mode, and rejects a different node ID", async () => {
++    const first = await store.initialize(nodeId);
++    const secondId = randomUUID();
++    const second = await new NodeIdentityStore(join(root, "other")).initialize(secondId);
++    expect(inspectPeerCertificate(first.certificate, nodeId).pin).not.toEqual(inspectPeerCertificate(second.certificate, secondId).pin);
++    expect(JSON.stringify(await new NodeIdentityStore(directory).load(nodeId)) === JSON.stringify(first)).toBe(true);
++    expect(JSON.stringify(await store.initialize(nodeId)) === JSON.stringify(first)).toBe(true);
++    expect((await stat(join(directory, "identity.json"))).mode & 0o777).toBe(0o600);
++    expect(await readdir(directory)).toEqual(["identity.json"]);
++    await expect(store.initialize(secondId)).rejects.toMatchObject({ code: "conflict" });
++    expect(() => inspectPeerCertificate(first.certificate, secondId)).toThrow("HA state: invalid");
++    expect(nodeTlsName(nodeId)).toMatch(/^node-[0-9a-f-]+\.homeio\.invalid$/);
++  });
++
++  it("binds an actual certificate to the signed provisional peer and rejects another key under the same node name", async () => {
++    const identity = await store.initialize(nodeId);
++    const credential = inspectPeerCertificate(identity.certificate, nodeId);
++    const pairing = new PairingStore(join(root, "pairing"));
++    await pairing.initialize();
++    const scope = { clusterId: randomUUID(), primaryNodeId: randomUUID(), generation: 1, primaryCertificatePin: randomBytes(32).toString("hex") };
++    const { invitation, token } = await pairing.issue(scope);
++    const peer = await pairing.claim(scope, {
++      invitationId: invitation.id, token, nodeId, publicKey: credential.publicKey,
++      signature: sign(null, pairingProofPayload(invitation, nodeId, credential.publicKey), identity.privateKey).toString("base64url"),
++    });
++    expect(bindPairedCertificate(peer, identity.certificate)).toEqual(credential);
++    const other = await new NodeIdentityStore(join(root, "other")).initialize(nodeId);
++    expect(() => bindPairedCertificate(peer, other.certificate)).toThrow("HA state: conflict");
++  });
++
++  it("rejects mismatched private keys, malformed certificate content and expired identities", async () => {
++    const first = await store.initialize(nodeId);
++    const other = await new NodeIdentityStore(join(root, "other")).initialize(randomUUID());
++    expect(() => inspectPeerCertificate(first.certificate + other.certificate, nodeId)).toThrow("HA state: invalid");
++    const record = join(directory, "identity.json");
++    const original = await readFile(record, "utf8");
++    await writeFile(record, JSON.stringify({ ...first, privateKey: other.privateKey }));
++    await expect(store.load(nodeId)).rejects.toMatchObject({ code: "invalid" });
++    await writeFile(record, original);
++    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 366 * 86400_000);
++    await expect(store.load(nodeId)).rejects.toMatchObject({ code: "invalid" });
++  });
++
++  it("never rotates or regenerates a missing local key automatically", async () => {
++    await store.initialize(nodeId);
++    await rm(join(directory, "identity.json"));
++    await expect(store.initialize(nodeId)).rejects.toMatchObject({ code: "missing" });
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/pairing.test.ts b/lib/server/modules/ha/__tests__/pairing.test.ts
+new file mode 100644
+index 0000000..d92a489
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/pairing.test.ts
+@@ -0,0 +1,102 @@
++import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
++import { mkdtemp, readFile, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { PairingStore, pairingProofPayload, type PairingInvitation, type PairingScope } from "../pairing";
++
++let root: string;
++let directory: string;
++let store: PairingStore;
++let scope: PairingScope;
++
++beforeEach(async () => {
++  root = await mkdtemp(join(tmpdir(), "homeio-ha-pairing-"));
++  directory = join(root, "pairing");
++  store = new PairingStore(directory);
++  scope = { clusterId: randomUUID(), primaryNodeId: randomUUID(), generation: 1, primaryCertificatePin: randomBytes(32).toString("hex") };
++  await store.initialize();
++});
++afterEach(async () => { vi.restoreAllMocks(); await rm(root, { recursive: true, force: true }); });
++
++function proof(invitation: PairingInvitation, token: string, nodeId = randomUUID()) {
++  const pair = generateKeyPairSync("ed25519");
++  const publicKey = pair.publicKey.export({ format: "der", type: "spki" }).toString("base64url");
++  return {
++    invitationId: invitation.id, token, nodeId, publicKey,
++    signature: sign(null, pairingProofPayload(invitation, nodeId, publicKey), pair.privateKey).toString("base64url"),
++  };
++}
++
++describe("durable provisional pairing", () => {
++  it("issues a high-entropy token without persisting the raw secret; accepts proof once across restart", async () => {
++    const { invitation, token } = await store.issue(scope);
++    expect(Buffer.from(token, "base64url")).toHaveLength(32);
++    expect(await readFile(join(directory, "pairing.json"), "utf8")).not.toContain(token);
++    const claim = proof(invitation, token);
++    const peer = await new PairingStore(directory).claim(scope, claim);
++    expect(peer).toMatchObject({ invitationId: invitation.id, nodeId: claim.nodeId, publicKey: claim.publicKey });
++    expect(await store.pending(scope)).toEqual(peer);
++    await expect(store.claim(scope, claim)).rejects.toMatchObject({ code: "conflict" });
++    await expect(store.issue(scope)).rejects.toMatchObject({ code: "conflict" });
++    expect(await readFile(join(directory, "pairing.json"), "utf8")).not.toContain(token);
++  });
++
++  it("rejects invalid proof, token, self-pairing and changed primary scope without consuming the invite", async () => {
++    const { invitation, token } = await store.issue(scope);
++    const claim = proof(invitation, token);
++    for (const bad of [
++      { ...claim, token: randomBytes(32).toString("base64url") },
++      { ...claim, signature: randomBytes(64).toString("base64url") },
++      { ...claim, nodeId: randomUUID() },
++      { ...claim, publicKey: proof(invitation, token).publicKey },
++      { ...claim, invitationId: randomUUID() },
++      proof(invitation, token, scope.primaryNodeId),
++    ]) await expect(store.claim(scope, bad)).rejects.toMatchObject({ code: "conflict" });
++    for (const changed of [
++      { ...scope, generation: 2 }, { ...scope, clusterId: randomUUID() },
++      { ...scope, primaryNodeId: randomUUID() }, { ...scope, primaryCertificatePin: "0".repeat(64) },
++    ]) await expect(store.claim(changed, claim)).rejects.toMatchObject({ code: "conflict" });
++    await expect(store.claim(scope, claim)).resolves.toMatchObject({ nodeId: claim.nodeId });
++  });
++
++  it("rejects expired invitations, stale transcripts and backward clock jumps", async () => {
++    const time = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
++    const first = await store.issue(scope, 1000);
++    const claim = proof(first.invitation, first.token);
++    time.mockReturnValue(999_999);
++    await expect(store.claim(scope, claim)).rejects.toMatchObject({ code: "conflict" });
++    time.mockReturnValue(1_001_000);
++    await expect(store.claim(scope, claim)).rejects.toMatchObject({ code: "conflict" });
++    const next = await store.issue(scope);
++    await expect(store.claim(scope, { ...claim, invitationId: next.invitation.id, token: next.token })).rejects.toMatchObject({ code: "conflict" });
++  });
++
++  it("allows only one concurrent claim and rejects stale cancellation", async () => {
++    const { invitation, token } = await store.issue(scope);
++    const results = await Promise.allSettled([
++      store.claim(scope, proof(invitation, token)), new PairingStore(directory).claim(scope, proof(invitation, token)),
++    ]);
++    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
++    await store.cancel(scope, invitation.id);
++    const next = await store.issue(scope);
++    await expect(store.cancel(scope, invitation.id)).rejects.toMatchObject({ code: "conflict" });
++    await expect(store.claim(scope, proof(next.invitation, next.token))).resolves.toBeDefined();
++  });
++
++  it("fails closed after a missing ledger; does not regenerate record on restart", async () => {
++    await rm(join(directory, "pairing.json"));
++    await expect(store.initialize()).rejects.toMatchObject({ code: "missing" });
++    await expect(store.issue(scope)).rejects.toMatchObject({ code: "missing" });
++  });
++
++  it("rejects oversized, unexpected and malformed inputs without leaking submitted secrets", async () => {
++    const { invitation, token } = await store.issue(scope);
++    const claim = proof(invitation, token);
++    await expect(store.claim(scope, { ...claim, extra: token })).rejects.toMatchObject({ message: "HA state: invalid" });
++    await expect(store.claim(scope, { ...claim, publicKey: "a".repeat(100_000) })).rejects.toMatchObject({ code: "invalid" });
++    await expect(store.claim(scope, { ...claim, token: "a".repeat(43) })).rejects.toMatchObject({ code: "invalid" });
++    await expect(store.issue(scope, 600_001)).rejects.toMatchObject({ code: "invalid" });
++    await expect(store.claim(scope, claim)).resolves.toBeDefined();
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/peer-tls.test.ts b/lib/server/modules/ha/__tests__/peer-tls.test.ts
+new file mode 100644
+index 0000000..624b2f9
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/peer-tls.test.ts
+@@ -0,0 +1,90 @@
++import { mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { randomUUID } from "node:crypto";
++import { connect, createServer, type TLSSocket, type ConnectionOptions } from "node:tls";
++import { describe, expect, it } from "vitest";
++import { inspectPeerCertificate, NodeIdentityStore, type PeerCertificate } from "../node-identity";
++import { authenticatedPeer, peerClientOptions, peerServerOptions } from "../peer-tls";
++
++describe("native operational peer TLS", () => {
++  it("requires a trusted certificate, validates the server identity, and denies revoked peers even on an open connection", async () => {
++    const root = await mkdtemp(join(tmpdir(), "homeio-ha-mtls-"));
++    const sockets = new Set<TLSSocket>();
++    try {
++      const primary = await new NodeIdentityStore(join(root, "primary")).initialize(randomUUID());
++      const standby = await new NodeIdentityStore(join(root, "standby")).initialize(randomUUID());
++      const stranger = await new NodeIdentityStore(join(root, "stranger")).initialize(randomUUID());
++      const primaryCert = inspectPeerCertificate(primary.certificate, primary.nodeId);
++      const standbyCert = inspectPeerCertificate(standby.certificate, standby.nodeId);
++      const strangerCert = inspectPeerCertificate(stranger.certificate, stranger.nodeId);
++      let trusted: PeerCertificate[] = [standbyCert];
++      let authorizedRequests = 0;
++      const server = createServer(peerServerOptions(primary, trusted), socket => {
++        sockets.add(socket);
++        socket.on("error", () => {});
++        socket.on("close", () => sockets.delete(socket));
++        socket.on("data", () => {
++          try {
++            authenticatedPeer(socket, trusted);
++            authorizedRequests++;
++            socket.write("allowed");
++          } catch {
++            socket.end("denied");
++          }
++        });
++      });
++      try {
++        await new Promise<void>((resolve, reject) => {
++          server.once("error", reject);
++          server.listen(0, "127.0.0.1", resolve);
++        });
++        const address = server.address();
++        if (!address || typeof address === "string") throw new Error("Missing test listener");
++        const port = address.port;
++        const request = (options: ConnectionOptions): Promise<string> => new Promise(resolve => {
++          const client = connect({ ...options, port, host: "127.0.0.1" }, () => client.write("request"));
++          sockets.add(client);
++          client.setTimeout(2000, () => client.destroy(new Error("test timeout")));
++          client.once("data", chunk => { resolve(chunk.toString()); client.destroy(); });
++          client.once("error", () => resolve("rejected"));
++          client.once("close", () => { sockets.delete(client); resolve("rejected"); });
++        });
++        const good = peerClientOptions(standby, primaryCert);
++        expect(await request(good)).toBe("allowed");
++        expect(await request(peerClientOptions(stranger, primaryCert))).toBe("rejected");
++        expect(await request({ ...good, key: undefined, cert: undefined })).toBe("rejected");
++        expect(await request({ ...good, minVersion: "TLSv1.2", maxVersion: "TLSv1.2" })).toBe("rejected");
++        expect(await request({ ...good, servername: "wrong.homeio.invalid" })).toBe("rejected");
++        expect(await request(peerClientOptions(standby, strangerCert))).toBe("rejected");
++        expect(() => peerClientOptions(standby, { ...primaryCert, pin: "0".repeat(64) })).toThrow("HA state: conflict");
++        expect(() => peerServerOptions(primary, [])).toThrow("HA state: conflict");
++        expect(() => peerServerOptions(primary, [standbyCert, standbyCert])).toThrow("HA state: conflict");
++
++        // Same connection, two operations: revoke between them without
++        // depending on the TLS context refresh or closing the first socket.
++        const responses = await new Promise<string[]>((resolve, reject) => {
++          const client = connect({ ...good, port, host: "127.0.0.1" }, () => client.write("first"));
++          sockets.add(client);
++          client.setTimeout(2000, () => client.destroy(new Error("test timeout")));
++          const seen: string[] = [];
++          client.on("data", chunk => {
++            seen.push(chunk.toString());
++            if (seen.length === 1) { trusted = []; client.write("second"); }
++            else { resolve(seen); client.destroy(); }
++          });
++          client.once("error", reject);
++          client.once("close", () => { sockets.delete(client); if (seen.length !== 2) reject(new Error("Incomplete responses")); });
++        });
++        expect(responses).toEqual(["allowed", "denied"]);
++        expect(authorizedRequests).toBe(2);
++        expect(await request(good)).toBe("denied");
++      } finally {
++        for (const socket of sockets) socket.destroy();
++        await new Promise<void>(resolve => server.close(() => resolve()));
++      }
++    } finally {
++      await rm(root, { recursive: true, force: true });
++    }
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/peer-trust.test.ts b/lib/server/modules/ha/__tests__/peer-trust.test.ts
+new file mode 100644
+index 0000000..76c5b15
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/peer-trust.test.ts
+@@ -0,0 +1,125 @@
++import { randomUUID, sign } from "node:crypto";
++import { mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { PairingStore, pairingProofPayload, type PairingScope } from "../pairing";
++import { inspectPeerCertificate, NodeIdentityStore, type NodeIdentity } from "../node-identity";
++import { ClusterStateStore } from "../state-store";
++import type { ClusterState } from "../state";
++
++let root: string;
++let directory: string;
++let store: PairingStore;
++let stateStore: ClusterStateStore;
++let state: ClusterState;
++let scope: PairingScope;
++let peer: NodeIdentity;
++
++beforeEach(async () => {
++  root = await mkdtemp(join(tmpdir(), "homeio-ha-trust-"));
++  directory = join(root, "pairing");
++  store = new PairingStore(directory);
++  await store.initialize();
++  stateStore = new ClusterStateStore(join(root, "state"));
++  const initial = await stateStore.initialize();
++  const primary = await new NodeIdentityStore(join(root, "primary")).initialize(initial.nodeId);
++  const primaryCert = inspectPeerCertificate(primary.certificate, initial.nodeId);
++  scope = { clusterId: randomUUID(), primaryNodeId: initial.nodeId, generation: 1, primaryCertificatePin: primaryCert.pin };
++  state = await stateStore.compareAndSwap(initial.revision, {
++    ...initial, revision: 1, role: "primary",
++    membership: { clusterId: scope.clusterId, primaryNodeId: initial.nodeId, generation: 1, members: [initial.nodeId] },
++  });
++  peer = await new NodeIdentityStore(join(root, "peer")).initialize(randomUUID());
++});
++afterEach(async () => { await rm(root, { recursive: true, force: true }); });
++
++async function claim() {
++  const { invitation, token } = await store.issue(scope);
++  const certificate = inspectPeerCertificate(peer.certificate, peer.nodeId);
++  await store.claim(scope, {
++    invitationId: invitation.id, token, nodeId: peer.nodeId, publicKey: certificate.publicKey,
++    signature: sign(null, pairingProofPayload(invitation, peer.nodeId, certificate.publicKey), peer.privateKey).toString("base64url"),
++  });
++  return { invitation, certificate };
++}
++
++async function admit() {
++  state = await stateStore.compareAndSwap(state.revision, {
++    ...state, revision: state.revision + 1,
++    membership: { ...state.membership!, generation: state.membership!.generation + 1, members: [...state.membership!.members, peer.nodeId] },
++  });
++}
++
++describe("durable peer trust and approval", () => {
++  it("stages only the exact claimed certificate and activates after exactly one durable membership addition", async () => {
++    const { invitation, certificate } = await claim();
++    expect(await store.activeTrust(state)).toEqual([]);
++    const other = await new NodeIdentityStore(join(root, "other")).initialize(peer.nodeId);
++    await expect(store.stageApproval(state, scope.primaryCertificatePin, invitation.id, other.certificate)).rejects.toMatchObject({ code: "conflict" });
++    await expect(store.stageApproval(state, scope.primaryCertificatePin, randomUUID(), peer.certificate)).rejects.toMatchObject({ code: "conflict" });
++    expect((await store.stageApproval(state, scope.primaryCertificatePin, invitation.id, peer.certificate)).status).toBe("staged");
++    const restarted = new PairingStore(directory);
++    expect(await restarted.activeTrust(state)).toEqual([]);
++    await expect(restarted.issue(scope)).rejects.toMatchObject({ code: "conflict" });
++    await expect(restarted.activateApproved(state, invitation.id)).rejects.toMatchObject({ code: "conflict" });
++    await admit();
++    const wrong = { ...state, membership: { ...state.membership!, members: [...state.membership!.members, randomUUID()] } };
++    await expect(restarted.activateApproved(wrong, invitation.id)).rejects.toMatchObject({ code: "conflict" });
++    expect(await restarted.activeTrust(state)).toEqual([]);
++    await restarted.activateApproved(state, invitation.id);
++    expect(await new PairingStore(directory).activeTrust(state)).toEqual([certificate]);
++    expect(await restarted.activeTrust({ ...state, membership: { ...state.membership!, generation: 1 } })).toEqual([]);
++    expect(await restarted.activeTrust({ ...state, membership: { ...state.membership!, members: [state.nodeId] } })).toEqual([]);
++  });
++
++  it("revokes a peer before membership removal, persists revocation, and prevents reusing the retired key", async () => {
++    const { invitation, certificate } = await claim();
++    await store.stageApproval(state, scope.primaryCertificatePin, invitation.id, peer.certificate);
++    await admit();
++    await store.activateApproved(state, invitation.id);
++    await expect(store.revoke(state, invitation.id, "0".repeat(64))).rejects.toMatchObject({ code: "conflict" });
++    await store.revoke(state, invitation.id, certificate.pin);
++    const restarted = new PairingStore(directory);
++    expect(await restarted.activeTrust(state)).toEqual([]);
++    await expect(restarted.activateApproved(state, invitation.id)).rejects.toMatchObject({ code: "conflict" });
++    // Simulate a later explicit membership removal; actual removal workflow is
++    // a subsequent phase, not implemented by the trust ledger.
++    state = { ...state, membership: { ...state.membership!, generation: 3, members: [state.nodeId] } };
++    scope = { ...scope, generation: 3 };
++    const second = await claim();
++    await expect(restarted.stageApproval(state, scope.primaryCertificatePin, second.invitation.id, peer.certificate)).rejects.toMatchObject({ code: "conflict" });
++    await restarted.cancel(scope, second.invitation.id);
++    peer = await new NodeIdentityStore(join(root, "replacement")).initialize(peer.nodeId);
++    const replacement = await claim();
++    await expect(restarted.stageApproval(state, scope.primaryCertificatePin, replacement.invitation.id, peer.certificate)).resolves.toMatchObject({ status: "staged" });
++  });
++
++  it("atomically excludes concurrent approval and cancellation, and refuses stale scope", async () => {
++    const { invitation } = await claim();
++    const wrong = { ...state, membership: { ...state.membership!, generation: 2 } };
++    await expect(store.stageApproval(wrong, scope.primaryCertificatePin, invitation.id, peer.certificate)).rejects.toMatchObject({ code: "conflict" });
++    const results = await Promise.allSettled([
++      store.cancel(scope, invitation.id),
++      new PairingStore(directory).stageApproval(state, scope.primaryCertificatePin, invitation.id, peer.certificate),
++    ]);
++    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
++    expect(await store.activeTrust(state)).toEqual([]);
++  });
++
++  it("rejects unrelated cluster state, prohibits changing ledger binding, and allows sequential extra nodes", async () => {
++    const first = await claim();
++    await store.stageApproval(state, scope.primaryCertificatePin, first.invitation.id, peer.certificate);
++    await admit();
++    await store.activateApproved(state, first.invitation.id);
++    await expect(store.activeTrust({ ...state, membership: { ...state.membership!, clusterId: randomUUID() } })).rejects.toMatchObject({ code: "conflict" });
++    await expect(store.issue({ ...scope, primaryNodeId: randomUUID() })).rejects.toMatchObject({ code: "conflict" });
++    scope = { ...scope, generation: 2 };
++    peer = await new NodeIdentityStore(join(root, "third")).initialize(randomUUID());
++    const second = await claim();
++    await store.stageApproval(state, scope.primaryCertificatePin, second.invitation.id, peer.certificate);
++    await admit();
++    await store.activateApproved(state, second.invitation.id);
++    expect(await store.activeTrust(state)).toHaveLength(2);
++  });
++});
+diff --git a/lib/server/modules/ha/local-record.ts b/lib/server/modules/ha/local-record.ts
+index b4c36a2..a73a39a 100644
+--- a/lib/server/modules/ha/local-record.ts
++++ b/lib/server/modules/ha/local-record.ts
+@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
+ import { ClusterStateError } from "./state";
+ 
+ const MAX_RECORD_BYTES = 64 * 1024;
+-type RecordName = "state.json" | "enrollment.json";
++type RecordName = "state.json" | "enrollment.json" | "pairing.json" | "identity.json";
+ 
+ function isCode(error: unknown, code: string) {
+   return typeof error === "object" && error !== null && "code" in error && error.code === code;
+@@ -103,7 +103,7 @@ export class LocalRecordStore<T> {
+     return withLock(this.directory, () => readRecord(this.directory, this.name, this.parse));
+   }
+ 
+-  async initialize(create: () => T): Promise<T> {
++  async initialize(create: () => T | Promise<T>): Promise<T> {
+     try { await mkdir(this.directory, { mode: 0o700 }); }
+     catch (error) {
+       if (isCode(error, "EEXIST")) return this.load();
+@@ -111,7 +111,7 @@ export class LocalRecordStore<T> {
+     }
+     await syncDirectory(dirname(this.directory));
+     return withLock(this.directory, async () => {
+-      const record = this.parse(create());
++      const record = this.parse(await create());
+       await persist(this.directory, this.name, record);
+       return record;
+     });
+diff --git a/lib/server/modules/ha/node-identity.ts b/lib/server/modules/ha/node-identity.ts
+new file mode 100644
+index 0000000..1eed693
+--- /dev/null
++++ b/lib/server/modules/ha/node-identity.ts
+@@ -0,0 +1,143 @@
++import "server-only";
++
++import { execFile } from "node:child_process";
++import { createHash, createPrivateKey, generateKeyPairSync, randomUUID, X509Certificate } from "node:crypto";
++import { open, rm } from "node:fs/promises";
++import { join } from "node:path";
++import { z } from "zod";
++import { LocalRecordStore } from "./local-record";
++import { ClusterStateError } from "./state";
++import type { PendingPeer } from "./pairing";
++
++const nodeIdSchema = z.uuid().refine(value => value === value.toLowerCase());
++const identitySchema = z.strictObject({
++  version: z.literal(1),
++  nodeId: nodeIdSchema,
++  privateKey: z.string().max(2048),
++  certificate: z.string().max(4096),
++});
++export type NodeIdentity = z.infer<typeof identitySchema>;
++
++export type PeerCertificate = {
++  nodeId: string;
++  certificate: string;
++  pin: string;
++  publicKey: string;
++};
++
++function invalid(): never {
++  throw new ClusterStateError("invalid");
++}
++
++export function nodeTlsName(nodeId: string): string {
++  if (!nodeIdSchema.safeParse(nodeId).success) invalid();
++  return `node-${nodeId}.homeio.invalid`;
++}
++
++/** Validate the narrow certificate profile used by Homeio's pinned trust.
++ * A certificate passing these checks is not trusted until explicitly enrolled.
++ * The synthetic DNS name is an identity, never a DNS lookup target. */
++export function inspectPeerCertificate(value: unknown, nodeId: string): PeerCertificate {
++  const hostname = nodeTlsName(nodeId);
++  if (typeof value !== "string" || value.length > 4096) invalid();
++  try {
++    const certificate = new X509Certificate(value);
++    const now = Date.now();
++    const usage = certificate.keyUsage ?? [];
++    if (certificate.toString() !== value || certificate.ca || certificate.subject !== certificate.issuer ||
++        !certificate.verify(certificate.publicKey) || certificate.publicKey.asymmetricKeyType !== "ed25519" ||
++        certificate.subjectAltName !== `DNS:${hostname}` ||
++        !usage.includes("1.3.6.1.5.5.7.3.1") || !usage.includes("1.3.6.1.5.5.7.3.2") ||
++        now < certificate.validFromDate.getTime() || now >= certificate.validToDate.getTime()) invalid();
++    return {
++      nodeId, certificate: value,
++      pin: createHash("sha256").update(certificate.raw).digest("hex"),
++      publicKey: certificate.publicKey.export({ format: "der", type: "spki" }).toString("base64url"),
++    };
++  } catch {
++    return invalid();
++  }
++}
++
++/** Bind the certificate to the key possession already proved in pairing.
++ * This is still provisional: preflight, authorization and durable trust
++ * enrollment must succeed before any operational channel accepts it. */
++export function bindPairedCertificate(peer: PendingPeer, certificate: unknown): PeerCertificate {
++  const inspected = inspectPeerCertificate(certificate, peer.nodeId);
++  if (inspected.publicKey !== peer.publicKey) throw new ClusterStateError("conflict");
++  return inspected;
++}
++
++function parseIdentity(input: unknown): NodeIdentity {
++  const result = identitySchema.safeParse(input);
++  if (!result.success) invalid();
++  const identity = result.data;
++  try {
++    const key = createPrivateKey(identity.privateKey);
++    if (key.asymmetricKeyType !== "ed25519" ||
++        key.export({ format: "pem", type: "pkcs8" }) !== identity.privateKey) invalid();
++    inspectPeerCertificate(identity.certificate, identity.nodeId);
++    if (!new X509Certificate(identity.certificate).checkPrivateKey(key)) invalid();
++    return identity;
++  } catch {
++    return invalid();
++  }
++}
++
++/** OpenSSL is already installed by the native Homeio installer. The temporary
++ * key is created inside the locked 0700 identity directory, never in /tmp.
++ * A crash may leave it there with the lock; recovery must reconcile the record.
++ * No shell, key in argv or raw subprocess error is exposed. */
++async function makeCertificate(directory: string, nodeId: string, privateKey: string): Promise<string> {
++  const hostname = nodeTlsName(nodeId);
++  const path = join(directory, `.identity-${randomUUID()}.key`);
++  const handle = await open(path, "wx", 0o600);
++  try {
++    try { await handle.writeFile(privateKey, "utf8"); }
++    finally { await handle.close(); }
++    return await new Promise<string>((resolve, reject) => {
++      execFile("/usr/bin/openssl", [
++        "req", "-new", "-x509", "-key", path, "-days", "365",
++        "-subj", `/CN=${hostname}`,
++        "-addext", `subjectAltName=DNS:${hostname}`,
++        "-addext", "basicConstraints=critical,CA:FALSE",
++        "-addext", "keyUsage=critical,digitalSignature",
++        "-addext", "extendedKeyUsage=serverAuth,clientAuth",
++      ], { timeout: 10_000, maxBuffer: 8192, encoding: "utf8", env: { NODE_ENV: "production", PATH: "/usr/bin:/bin", OPENSSL_CONF: "/dev/null" } },
++      (error, stdout) => {
++        if (error) reject(new ClusterStateError("invalid"));
++        else resolve(stdout);
++      });
++    });
++  } finally {
++    await rm(path, { force: true });
++  }
++}
++
++/** Identity path is explicit, local-only and independent from replicated data.
++ * Never call initialize as missing-key recovery or from an HTTP request. */
++export class NodeIdentityStore {
++  private readonly record: LocalRecordStore<NodeIdentity>;
++
++  constructor(private readonly directory: string) {
++    this.record = new LocalRecordStore(directory, "identity.json", parseIdentity);
++  }
++
++  async initialize(nodeId: string): Promise<NodeIdentity> {
++    nodeTlsName(nodeId);
++    const identity = await this.record.initialize(async () => {
++      const pair = generateKeyPairSync("ed25519");
++      const privateKey = pair.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
++      return { version: 1, nodeId, privateKey, certificate: await makeCertificate(this.directory, nodeId, privateKey) };
++    });
++    if (identity.nodeId !== nodeId) throw new ClusterStateError("conflict");
++    return identity;
++  }
++
++  async load(nodeId: string): Promise<NodeIdentity> {
++    nodeTlsName(nodeId);
++    const identity = await this.record.load();
++    if (identity.nodeId !== nodeId) throw new ClusterStateError("conflict");
++    return identity;
++  }
++}
+diff --git a/lib/server/modules/ha/pairing.ts b/lib/server/modules/ha/pairing.ts
+new file mode 100644
+index 0000000..d534bee
+--- /dev/null
++++ b/lib/server/modules/ha/pairing.ts
+@@ -0,0 +1,352 @@
++import "server-only";
++
++import {
++  createHash, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify,
++} from "node:crypto";
++import { z } from "zod";
++import { LocalRecordStore } from "./local-record";
++import { ClusterStateError, parseClusterState, type ClusterState } from "./state";
++import { bindPairedCertificate, inspectPeerCertificate, type PeerCertificate } from "./node-identity";
++
++const MAX_TTL_MS = 10 * 60_000;
++const id = z.uuid();
++const hex = z.string().regex(/^[a-f0-9]{64}$/);
++const randomValue = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
++const publicKey = z.string().regex(/^[A-Za-z0-9_-]{59}$/);
++const signature = z.string().regex(/^[A-Za-z0-9_-]{86}$/);
++const millis = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
++const scopeSchema = z.strictObject({
++  clusterId: id,
++  primaryNodeId: id,
++  generation: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
++  primaryCertificatePin: hex,
++});
++const invitationSchema = z.strictObject({
++  version: z.literal(1),
++  id,
++  scope: scopeSchema,
++  challenge: randomValue,
++  issuedAt: millis,
++  expiresAt: millis,
++}).refine(value => value.expiresAt > value.issuedAt && value.expiresAt - value.issuedAt <= MAX_TTL_MS);
++const claimSchema = z.strictObject({
++  invitationId: id,
++  token: randomValue,
++  nodeId: id,
++  publicKey,
++  signature,
++});
++const pendingSchema = z.strictObject({
++  invitationId: id,
++  scope: scopeSchema,
++  nodeId: id,
++  publicKey,
++  claimedAt: millis,
++});
++const sessionSchema = z.discriminatedUnion("status", [
++  z.strictObject({ status: z.literal("empty") }),
++  z.strictObject({
++    status: z.literal("issued"),
++    invitation: invitationSchema,
++    tokenDigest: hex,
++  }),
++  z.strictObject({ status: z.literal("pending"), peer: pendingSchema }),
++]);
++
++// Bounded records fit the local-record 64 KiB limit. Retired keys remain
++// tombstoned; a later explicitly authorized compaction protocol is required
++// before the safety cap can be raised or old tombstones removed.
++const MAX_PEERS = 32;
++const MAX_RETIRED = 128;
++const bindingSchema = z.strictObject({ clusterId: id, localNodeId: id });
++const certificateSchema = z.strictObject({
++  nodeId: id, certificate: z.string().max(4096), pin: hex, publicKey,
++});
++const grantSchema = z.strictObject({
++  status: z.enum(["staged", "active"]),
++  invitationId: id,
++  peer: certificateSchema,
++  sourceGeneration: scopeSchema.shape.generation.max(Number.MAX_SAFE_INTEGER - 1),
++  sourceMembership: hex,
++});
++const retiredSchema = z.strictObject({
++  invitationId: id, nodeId: id, pin: hex, publicKey,
++});
++const ledgerSchema = z.strictObject({
++  version: z.literal(1),
++  binding: bindingSchema.nullable(),
++  session: sessionSchema,
++  grants: z.array(grantSchema).max(MAX_PEERS),
++  retired: z.array(retiredSchema).max(MAX_RETIRED),
++}).superRefine((ledger, ctx) => {
++  const invalid = () => ctx.addIssue({ code: "custom", message: "Inconsistent pairing ledger" });
++  if (!ledger.binding) {
++    if (ledger.session.status !== "empty" || ledger.grants.length || ledger.retired.length) invalid();
++    return;
++  }
++  const scope = ledger.session.status === "issued" ? ledger.session.invitation.scope :
++    ledger.session.status === "pending" ? ledger.session.peer.scope : null;
++  if (scope && (scope.clusterId !== ledger.binding.clusterId || scope.primaryNodeId !== ledger.binding.localNodeId)) invalid();
++  const entries = [...ledger.grants.map(grant => ({
++    invitationId: grant.invitationId, ...grant.peer,
++  })), ...ledger.retired];
++  if (new Set(entries.map(entry => entry.invitationId)).size !== entries.length ||
++      new Set(entries.map(entry => entry.pin)).size !== entries.length ||
++      new Set(entries.map(entry => entry.publicKey)).size !== entries.length ||
++      new Set(ledger.grants.map(grant => grant.peer.nodeId)).size !== ledger.grants.length ||
++      entries.some(entry => entry.nodeId === ledger.binding!.localNodeId) ||
++      ledger.grants.filter(grant => grant.status === "staged").length > 1 ||
++      ledger.retired.length + ledger.grants.length > MAX_RETIRED ||
++      (ledger.grants.some(grant => grant.status === "staged") && ledger.session.status !== "empty")) invalid();
++});
++
++export type PairingScope = z.infer<typeof scopeSchema>;
++export type PairingInvitation = z.infer<typeof invitationSchema>;
++export type PendingPeer = z.infer<typeof pendingSchema>;
++type Ledger = z.infer<typeof ledgerSchema>;
++export type PeerGrant = z.infer<typeof grantSchema>;
++
++function invalid(): never {
++  throw new ClusterStateError("invalid");
++}
++function conflict(): never {
++  throw new ClusterStateError("conflict");
++}
++function parse<T>(schema: z.ZodType<T>, input: unknown): T {
++  const result = schema.safeParse(input);
++  if (!result.success) invalid();
++  return result.data;
++}
++function decode(value: string, bytes: number): Buffer {
++  const decoded = Buffer.from(value, "base64url");
++  if (decoded.length !== bytes || decoded.toString("base64url") !== value) invalid();
++  return decoded;
++}
++function digest(value: Buffer): Buffer {
++  return createHash("sha256").update(value).digest();
++}
++function sameScope(a: PairingScope, b: PairingScope): boolean {
++  return a.clusterId === b.clusterId && a.primaryNodeId === b.primaryNodeId &&
++    a.generation === b.generation && a.primaryCertificatePin === b.primaryCertificatePin;
++}
++
++function empty(): Ledger {
++  return { version: 1, binding: null, session: { status: "empty" }, grants: [], retired: [] };
++}
++function bindingFor(scope: PairingScope) {
++  return { clusterId: scope.clusterId, localNodeId: scope.primaryNodeId };
++}
++function matchesBinding(ledger: Ledger, state: ClusterState): boolean {
++  return ledger.binding?.clusterId === state.membership?.clusterId && ledger.binding?.localNodeId === state.nodeId;
++}
++function primaryScope(state: ClusterState, pin: string): PairingScope {
++  if (state.role !== "primary" || !state.membership || state.operation) return conflict();
++  return parse(scopeSchema, {
++    clusterId: state.membership.clusterId, primaryNodeId: state.nodeId,
++    generation: state.membership.generation, primaryCertificatePin: pin,
++  });
++}
++function membershipDigest(members: readonly string[]): string {
++  return digest(Buffer.from(JSON.stringify([...members].sort()), "utf8")).toString("hex");
++}
++
++/** Fixed, versioned transcript: binds the proof to exactly one invitation,
++ * cluster generation, primary TLS pin and prospective peer identity/key.
++ * The token is sent separately over the pinned bootstrap TLS connection. */
++export function pairingProofPayload(invitationInput: unknown, nodeId: string, key: string): Buffer {
++  const invitation = parse(invitationSchema, invitationInput);
++  parse(id, nodeId);
++  parse(publicKey, key);
++  decode(key, 44);
++  return Buffer.from(JSON.stringify([
++    "homeio/ha/pairing-proof/v1", invitation.id, invitation.scope.clusterId,
++    invitation.scope.primaryNodeId, invitation.scope.generation,
++    invitation.scope.primaryCertificatePin, invitation.challenge,
++    invitation.issuedAt, invitation.expiresAt, nodeId, key,
++  ]), "utf8");
++}
++
++function validProof(invitation: PairingInvitation, claim: z.infer<typeof claimSchema>): boolean {
++  try {
++    const der = decode(claim.publicKey, 44);
++    const key = createPublicKey({ key: der, format: "der", type: "spki" });
++    if (key.asymmetricKeyType !== "ed25519" ||
++        !key.export({ format: "der", type: "spki" }).equals(der)) return false;
++    return verify(null, pairingProofPayload(invitation, claim.nodeId, claim.publicKey), key,
++      decode(claim.signature, 64));
++  } catch {
++    return false;
++  }
++}
++
++/** Internal local-admin primitive, one invitation/provisional peer at a time.
++ * Caller must authorize the current primary and validate the actual TLS peer.
++ * This ledger does not admit membership, expose routes, or enable workloads.
++ * Its directory must be private, host-local and excluded from backups. */
++export class PairingStore {
++  private readonly record: LocalRecordStore<Ledger>;
++
++  constructor(directory: string) {
++    this.record = new LocalRecordStore(directory, "pairing.json", input => parse(ledgerSchema, input));
++  }
++
++  /** Explicit fresh initialization only. Never initialize on a request. */
++  async initialize(): Promise<void> {
++    await this.record.initialize(empty);
++  }
++
++  async issue(scopeInput: unknown, ttlMs = MAX_TTL_MS): Promise<{ invitation: PairingInvitation; token: string }> {
++    const scope = parse(scopeSchema, scopeInput);
++    if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) invalid();
++    const token = randomBytes(32).toString("base64url");
++    const issuedAt = Date.now();
++    const invitation = parse(invitationSchema, {
++      version: 1, id: randomUUID(), scope, challenge: randomBytes(32).toString("base64url"),
++      issuedAt, expiresAt: issuedAt + ttlMs,
++    });
++    await this.record.update(previous => {
++      const binding = bindingFor(scope);
++      if (previous.binding && (previous.binding.clusterId !== binding.clusterId ||
++          previous.binding.localNodeId !== binding.localNodeId)) conflict();
++      const session = previous.session;
++      if (previous.grants.length >= MAX_PEERS || previous.retired.length + previous.grants.length >= MAX_RETIRED ||
++          previous.grants.some(grant => grant.status === "staged") ||
++          session.status === "pending" || (session.status === "issued" &&
++          (issuedAt < session.invitation.issuedAt || issuedAt < session.invitation.expiresAt))) conflict();
++      return { ...previous, binding, session: { status: "issued", invitation, tokenDigest: digest(decode(token, 32)).toString("hex") } };
++    });
++    return { invitation, token };
++  }
++
++  /** Verify token and proof inside the durable single-writer transition. */
++  async claim(scopeInput: unknown, input: unknown): Promise<PendingPeer> {
++    const scope = parse(scopeSchema, scopeInput);
++    const claim = parse(claimSchema, input);
++    const presented = digest(decode(claim.token, 32));
++    const next = await this.record.update(previous => {
++      if (previous.session.status !== "issued") conflict();
++      const { invitation, tokenDigest } = previous.session;
++      const now = Date.now();
++      if (!sameScope(invitation.scope, scope) || claim.invitationId !== invitation.id ||
++          claim.nodeId === scope.primaryNodeId || now < invitation.issuedAt || now >= invitation.expiresAt ||
++          !timingSafeEqual(presented, Buffer.from(tokenDigest, "hex")) ||
++          !validProof(invitation, claim)) conflict();
++      return {
++        ...previous, session: { status: "pending", peer: {
++          invitationId: invitation.id, scope, nodeId: claim.nodeId, publicKey: claim.publicKey, claimedAt: now,
++        } },
++      };
++    });
++    if (next.session.status !== "pending") return conflict();
++    return next.session.peer;
++  }
++
++  async pending(scopeInput: unknown): Promise<PendingPeer | null> {
++    const scope = parse(scopeSchema, scopeInput);
++    const current = (await this.record.load()).session;
++    if (current.status !== "pending") return null;
++    if (!sameScope(scope, current.peer.scope)) conflict();
++    return current.peer;
++  }
++
++  /** Cancel an exact invitation or reject its provisional peer. A late request
++   * cannot clear a newer invitation. An authenticated local admin is required. */
++  async cancel(scopeInput: unknown, invitationId: string): Promise<void> {
++    const scope = parse(scopeSchema, scopeInput);
++    parse(id, invitationId);
++    await this.record.update(previous => {
++      const session = previous.session;
++      if (session.status === "empty") conflict();
++      const active = session.status === "issued" ? session.invitation : {
++        id: session.peer.invitationId, scope: session.peer.scope,
++      };
++      if (active.id !== invitationId || !sameScope(active.scope, scope)) conflict();
++      return { ...previous, session: { status: "empty" } };
++    });
++  }
++
++  /** Called only by the authenticated local-admin approval workflow AFTER
++   * compatibility preflight. Consume the exact pending proof and stage its
++   * certificate atomically. Staging never grants operational access. */
++  async stageApproval(stateInput: unknown, primaryPin: string, invitationId: string, certificate: unknown): Promise<PeerGrant> {
++    const state = parseClusterState(stateInput);
++    const scope = primaryScope(state, primaryPin);
++    parse(id, invitationId);
++    const next = await this.record.update(previous => {
++      const session = previous.session;
++      if (!matchesBinding(previous, state) || session.status !== "pending" ||
++          session.peer.invitationId !== invitationId || !sameScope(session.peer.scope, scope) ||
++          state.membership!.members.includes(session.peer.nodeId) ||
++          scope.generation >= Number.MAX_SAFE_INTEGER || previous.grants.length >= MAX_PEERS ||
++          previous.retired.length + previous.grants.length >= MAX_RETIRED ||
++          previous.grants.some(grant => grant.status === "staged")) conflict();
++      const peer = bindPairedCertificate(session.peer, certificate);
++      if (previous.grants.some(grant => grant.peer.nodeId === peer.nodeId ||
++          grant.peer.pin === peer.pin || grant.peer.publicKey === peer.publicKey) ||
++          previous.retired.some(entry => entry.pin === peer.pin || entry.publicKey === peer.publicKey)) conflict();
++      const grant: PeerGrant = {
++        status: "staged", invitationId, peer, sourceGeneration: scope.generation,
++        sourceMembership: membershipDigest(state.membership!.members),
++      };
++      return { ...previous, session: { status: "empty" }, grants: [...previous.grants, grant] };
++    });
++    return next.grants.find(grant => grant.invitationId === invitationId) ?? conflict();
++  }
++
++  /** Complete only after exactly this single peer was admitted in the next
++   * durable membership generation. Any crash before this step denies access.
++   * No write to cluster membership is performed by these primitives. */
++  async activateApproved(stateInput: unknown, invitationId: string): Promise<void> {
++    const state = parseClusterState(stateInput);
++    parse(id, invitationId);
++    await this.record.update(previous => {
++      const grant = previous.grants.find(item => item.invitationId === invitationId);
++      if (!matchesBinding(previous, state) || state.role !== "primary" || state.operation ||
++          !state.membership || !grant || grant.status !== "staged" ||
++          state.membership.generation !== grant.sourceGeneration + 1 ||
++          !state.membership.members.includes(grant.peer.nodeId) ||
++          membershipDigest(state.membership.members.filter(member => member !== grant.peer.nodeId)) !== grant.sourceMembership) conflict();
++      inspectPeerCertificate(grant.peer.certificate, grant.peer.nodeId);
++      return { ...previous, grants: previous.grants.map(item =>
++        item.invitationId === invitationId ? { ...item, status: "active" } : item) };
++    });
++  }
++
++  /** Explicit local-admin revocation removes staged/active trust even while
++   * membership still contains the node. Exact grant ID and pin prevent a late
++   * request revoking a different credential. No implicit membership removal. */
++  async revoke(stateInput: unknown, invitationId: string, pin: string): Promise<void> {
++    const state = parseClusterState(stateInput);
++    parse(id, invitationId);
++    parse(hex, pin);
++    await this.record.update(previous => {
++      if (!matchesBinding(previous, state)) conflict();
++      const grant = previous.grants.find(item => item.invitationId === invitationId && item.peer.pin === pin);
++      if (!grant || previous.retired.length >= MAX_RETIRED) conflict();
++      const { nodeId, publicKey } = grant.peer;
++      return { ...previous,
++        grants: previous.grants.filter(item => item.invitationId !== invitationId),
++        retired: [...previous.retired, { invitationId, nodeId, publicKey, pin }],
++      };
++    });
++  }
++
++  /** Supply a freshly read, validated local membership on each authorization.
++   * Neither provisional nor revoked peers are ever included. This is not role
++   * authorization and does not replace the independent ownership/boot guard. */
++  async activeTrust(stateInput: unknown): Promise<PeerCertificate[]> {
++    const state = parseClusterState(stateInput);
++    const current = await this.record.load();
++    if (!matchesBinding(current, state) || !state.membership ||
++        (state.role !== "primary" && state.role !== "standby")) conflict();
++    const cluster = state.membership;
++    return current.grants.flatMap(grant => {
++      if (grant.status !== "active" || cluster.generation <= grant.sourceGeneration ||
++          !cluster.members.includes(grant.peer.nodeId)) return [];
++      try {
++        const peer = inspectPeerCertificate(grant.peer.certificate, grant.peer.nodeId);
++        return peer.pin === grant.peer.pin && peer.publicKey === grant.peer.publicKey ? [peer] : [];
++      } catch { return []; }
++    });
++  }
++}
+diff --git a/lib/server/modules/ha/peer-tls.ts b/lib/server/modules/ha/peer-tls.ts
+new file mode 100644
+index 0000000..73e0eb8
+--- /dev/null
++++ b/lib/server/modules/ha/peer-tls.ts
+@@ -0,0 +1,75 @@
++import "server-only";
++
++import { createHash, timingSafeEqual } from "node:crypto";
++import { checkServerIdentity, type ConnectionOptions, type TLSSocket, type TlsOptions } from "node:tls";
++import { inspectPeerCertificate, nodeTlsName, type NodeIdentity, type PeerCertificate } from "./node-identity";
++import { ClusterStateError } from "./state";
++
++function conflict(): never {
++  throw new ClusterStateError("conflict");
++}
++
++function checked(peer: PeerCertificate): PeerCertificate {
++  const cert = inspectPeerCertificate(peer.certificate, peer.nodeId);
++  if (cert.pin !== peer.pin || cert.publicKey !== peer.publicKey) conflict();
++  return cert;
++}
++
++function matchesPin(raw: Buffer, pin: string): boolean {
++  return /^[a-f0-9]{64}$/.test(pin) &&
++    timingSafeEqual(createHash("sha256").update(raw).digest(), Buffer.from(pin, "hex"));
++}
++
++/** Operational client options. The caller connects to a separately vetted
++ * private IP; the synthetic TLS name binds identity independently of routing.
++ * The trust record must be approved and current, never supplied by a request. */
++export function peerClientOptions(local: NodeIdentity, trusted: PeerCertificate): ConnectionOptions {
++  const peer = checked(trusted);
++  if (local.nodeId === peer.nodeId) conflict();
++  const expectedName = nodeTlsName(peer.nodeId);
++  return {
++    key: local.privateKey, cert: local.certificate, ca: peer.certificate,
++    minVersion: "TLSv1.3", rejectUnauthorized: true, servername: expectedName,
++    checkServerIdentity(host, certificate) {
++      if (host !== expectedName || !matchesPin(certificate.raw, peer.pin)) {
++        return new ClusterStateError("conflict");
++      }
++      return checkServerIdentity(expectedName, certificate);
++    },
++  };
++}
++
++/** Explicit per-peer trust, not the system CA set. No listener is opened here.
++ * Refuse empty/duplicate trust sets; reconfigure the listening TLS context
++ * when enrollment changes, and still check authorization on every operation. */
++export function peerServerOptions(local: NodeIdentity, trusted: readonly PeerCertificate[]): TlsOptions {
++  if (trusted.length === 0) conflict();
++  const ids = new Set<string>();
++  const pins = new Set<string>();
++  const certificates = trusted.map(record => {
++    const peer = checked(record);
++    if (peer.nodeId === local.nodeId || ids.has(peer.nodeId) || pins.has(peer.pin)) conflict();
++    ids.add(peer.nodeId);
++    pins.add(peer.pin);
++    return peer.certificate;
++  });
++  return {
++    key: local.privateKey, cert: local.certificate, ca: certificates,
++    minVersion: "TLSv1.3", rejectUnauthorized: true, requestCert: true,
++  };
++}
++
++/** A successful handshake alone is not authorization. Check the actual peer
++ * certificate against the current durable allowlist for EACH operation. The
++ * caller must also check live cluster membership, generation and role scope.
++ * Missing or revoked trust (including an already established socket) fails. */
++export function authenticatedPeer(socket: TLSSocket, currentTrust: readonly PeerCertificate[]): PeerCertificate {
++  if (!socket.authorized || socket.destroyed) conflict();
++  const cert = socket.getPeerX509Certificate();
++  if (!cert) return conflict();
++  const matches = currentTrust.filter(peer => matchesPin(cert.raw, peer.pin));
++  if (matches.length !== 1) conflict();
++  const peer = checked(matches[0]);
++  if (cert.toString() !== peer.certificate) conflict();
++  return peer;
++}
