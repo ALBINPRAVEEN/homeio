@@ -1,0 +1,772 @@
+diff --git a/docs/HA-PROGRESS.md b/docs/HA-PROGRESS.md
+index c18065b..d3f4b25 100644
+--- a/docs/HA-PROGRESS.md
++++ b/docs/HA-PROGRESS.md
+@@ -116,3 +116,12 @@ Repository instructions read (AGENTS.md, doc/contributing.md, doc/conventions.md
+ ## Phase 4b — enforce preflight at provisional trust approval
+ - Staging peer trust now requires the exact invitation/cluster/primary/target/generation, fresh source+target measurements and fresh local-admin plan approval. Recomputes preflight inside the locked approval transition; blocks insufficient space, mismatched plan/identity or stale evidence. A small free-space change may pass only if the same approved semantic plan still satisfies fresh capacity checks. Persists plan and evidence digest on the grant for future signed admission. Reports must come from trusted collectors and actual local admin workflow; no HTTP API or membership admission wired.
+ - 54/54 focused HA tests (13 files), targeted ESLint and full typecheck passed, plus previous 71/71 combined tests for scanner/boundary. Re-run full normal hooks after this correction/milestone. No dependencies, production changes or PR.
++
++## Pairing/preflight milestone — published
++- Normal precommit passed 2,441/2,441 tests across 422 files and lint-staged; normal prepush production build/typecheck/server build succeeded. Published identical verified tree 40c3f4f8784dccb792078b3de16d14eef79629bd as 063381d6b51d4951324a2616708d93038a8896b1 on feature/native-ha-cluster. Earlier cumulative patches are superseded by published code.
++
++## Phase 2h / Phase 3a — signed admission and private route selection
++- Preflight revalidated at activation, signed exact-generation receipt contains complete pinned roster and preflight digests. Receiver verifies pinned primary, local identity and locally approved plan, persists receipt, then verifies matching standby state and installs roster without overwriting changed/revoked trust. Acknowledgment binds exact receipt and receiver signature; no further invitation until prior admission acknowledged or explicitly revoked. Local independent marker checked in ack helper; actual runtime isolation/startup guard remains unintegrated. Disposable localhost end-to-end test exercises proof, receipt, standby state, marker, trust and acknowledgement; no protected workloads launched.
++- Demand-driven bounded private path selector prefers LAN then existing Tailscale/private VPN. Only confirmed transport failure permits fallback; identity/scope mismatch fails closed, bounded cooldown, cancellation, no idle polling or automatic replay of non-idempotent operations. Actual network probes must be pinned mTLS with live membership/role checks; real LAN/Tailscale host integration still pending.
++- Final 58/58 focused HA tests across 15 files passed, targeted ESLint and full typecheck passed. No dependencies added. Full precommit/prepush for this next isolated milestone still required. No deployment, runtime setup wiring, full data replication or manual failover yet.
++- Next: operational mTLS status/preflight transport, receipt rejection/reconciliation and credential renewal, then bounded audit logs/resource limits/replication/workload/ingress/failover gates. Proceed from exact published base plus current verified patch, never reapply earlier cumulative patches.
+diff --git a/lib/server/modules/ha/__tests__/admission-receipt.test.ts b/lib/server/modules/ha/__tests__/admission-receipt.test.ts
+new file mode 100644
+index 0000000..bea217b
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/admission-receipt.test.ts
+@@ -0,0 +1,97 @@
++import { randomUUID } from "node:crypto";
++import { mkdtemp, rm } from "node:fs/promises";
++import { createServer } from "node:net";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { describe, expect, it } from "vitest";
++import { createAdmissionAcknowledgment, createAdmissionReceipt, verifyAdmissionReceipt } from "../admission-receipt";
++import { startBootstrapListener } from "../bootstrap-transport";
++import { EnrollmentMarkerStore } from "../enrollment-marker";
++import { encodeJoinCode } from "../join-code";
++import { JoinIntentStore } from "../join-intent";
++import { inspectPeerCertificate, NodeIdentityStore } from "../node-identity";
++import { PairingStore } from "../pairing";
++import { assessPreflight, type PreflightEvidence } from "../preflight";
++import { ClusterStateStore } from "../state-store";
++
++async function availablePort() {
++  const server = createServer();
++  try {
++    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
++    const a = server.address();
++    if (!a || typeof a === "string") throw new Error("No test listener");
++    return a.port;
++  } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
++}
++
++describe("signed admission handoff", () => {
++  it("verifies receipt and roster, persists standby intent/state/trust, and requires signed ack before another join", async () => {
++    const root = await mkdtemp(join(tmpdir(), "homeio-ha-admit-"));
++    try {
++      const sourceState = new ClusterStateStore(join(root, "source-state"));
++      const targetState = new ClusterStateStore(join(root, "target-state"));
++      const original = await sourceState.initialize(), standalone = await targetState.initialize();
++      const local = await new NodeIdentityStore(join(root, "primary")).initialize(original.nodeId);
++      const target = await new NodeIdentityStore(join(root, "standby")).initialize(standalone.nodeId);
++      const primaryCert = inspectPeerCertificate(local.certificate, local.nodeId);
++      const scope = { clusterId: randomUUID(), primaryNodeId: local.nodeId, generation: 1, primaryCertificatePin: primaryCert.pin };
++      let primary = await sourceState.compareAndSwap(0, {
++        ...original, revision: 1, role: "primary",
++        membership: { clusterId: scope.clusterId, primaryNodeId: local.nodeId, generation: 1, members: [local.nodeId] },
++      });
++      const sourceTrust = new PairingStore(join(root, "source-trust"));
++      await sourceTrust.initialize();
++      const intentStore = new JoinIntentStore(join(root, "target-intent"));
++      await intentStore.initialize();
++      const invitation = await sourceTrust.issue(scope);
++      const endpoint = { host: "127.0.0.1", port: await availablePort() };
++      const listener = await startBootstrapListener({ endpoint, local, invitation: invitation.invitation, pairing: sourceTrust, loadState: () => sourceState.load() });
++      try {
++        const code = encodeJoinCode({ ...invitation, endpoint, certificate: local.certificate });
++        await intentStore.prepare(code, target, standalone);
++        await intentStore.claim(code, target, standalone);
++      } finally { await listener.close(); }
++      const capability = { homeioVersion: "2.2.0", databaseSchema: "42", platform: "linux" as const, architecture: "x64" as const, dockerApi: "1.45" };
++      const source = { version: 1 as const, clusterId: scope.clusterId, primaryNodeId: local.nodeId,
++        manifestDigest: "a".repeat(64), capabilities: capability, workload: { ramBytes: 1024, cpuCores: 1 },
++        datasets: [{ id: "files", kind: "files" as const, consistency: "quiesced" as const, bytes: 1024, stagingBytes: 1024, entries: 1 }] };
++      const backup = { version: 1 as const, nodeId: target.nodeId, capabilities: capability, workload: { ramBytes: 1024, cpuCores: 1 },
++        hasConflictingWorkloads: false, filesystems: [{ id: "dev-1", totalBytes: 10 * 1024 ** 3, availableBytes: 8 * 1024 ** 3,
++          availableInodes: 100, reserveBytes: 0, localPersistent: true, unixOwnership: true, caseSensitive: true }],
++        mappings: [{ datasetId: "files", filesystemId: "dev-1", path: "files", existing: "empty" as const, replicaClusterId: null, replicaManifestDigest: null }] };
++      const now = Date.now();
++      const evidence: PreflightEvidence = { source, target: backup, invitationId: invitation.invitation.id, generation: 1,
++        sourceMeasuredAt: now, targetMeasuredAt: now, approvedAt: now, approvedPlanDigest: assessPreflight(source, backup).planDigest };
++      await intentStore.approvePreflight(invitation.invitation.id, evidence);
++      await sourceTrust.stageApproval(primary, primaryCert.pin, invitation.invitation.id, target.certificate, evidence);
++      await expect(createAdmissionReceipt(primary, local, sourceTrust, invitation.invitation.id)).rejects.toMatchObject({ code: "conflict" });
++      primary = await sourceState.compareAndSwap(1, { ...primary, revision: 2,
++        membership: { ...primary.membership!, generation: 2, members: [local.nodeId, target.nodeId] } });
++      await sourceTrust.activateApproved(primary, invitation.invitation.id, evidence);
++      const receipt = await createAdmissionReceipt(primary, local, sourceTrust, invitation.invitation.id);
++      await expect(sourceTrust.issue({ ...scope, generation: 2 })).rejects.toMatchObject({ code: "conflict" });
++      const intent = (await intentStore.load())!;
++      expect(() => verifyAdmissionReceipt({ ...receipt, payload: { ...receipt.payload, preflightMeasurementDigest: "0".repeat(64) } }, intent, target, standalone)).toThrow("HA state: conflict");
++      expect(() => verifyAdmissionReceipt(receipt, { ...intent, approvedPlanDigest: null }, target, standalone)).toThrow("HA state: conflict");
++      await intentStore.saveAdmission(receipt, target, standalone);
++      const saved = (await new JoinIntentStore(join(root, "target-intent")).load())!;
++      const verified = verifyAdmissionReceipt(saved.receipt, saved, target, standalone);
++      const targetTrust = new PairingStore(join(root, "target-trust"));
++      await targetTrust.initialize();
++      await expect(targetTrust.installReceivedTrust(receipt, saved, target, standalone)).rejects.toMatchObject({ code: "conflict" });
++      // Disposable state only, not actual production isolation. Independent
++      // marker is written before standby state so an interrupted write blocks.
++      const marker = new EnrollmentMarkerStore(join(root, "target-marker"), join(root, "target-state"));
++      await marker.initialize(verified.standby);
++      const standby = await targetState.compareAndSwap(0, verified.standby);
++      await targetTrust.installReceivedTrust(receipt, saved, target, standby);
++      expect(await new PairingStore(join(root, "target-trust")).activeTrust(standby)).toEqual([primaryCert]);
++      const persistedMarker = await marker.load();
++      expect(() => createAdmissionAcknowledgment(saved, target, standby, { ...persistedMarker, revision: 0 })).toThrow("HA state: conflict");
++      const ack = createAdmissionAcknowledgment(saved, target, standby, persistedMarker);
++      await expect(sourceTrust.acknowledgeAdmission(primary, local, receipt, { ...ack, receiptDigest: "0".repeat(64) }, invitation.invitation.id)).rejects.toMatchObject({ code: "conflict" });
++      await sourceTrust.acknowledgeAdmission(primary, local, receipt, ack, invitation.invitation.id);
++      await expect(sourceTrust.issue({ ...scope, generation: 2 })).resolves.toBeDefined();
++    } finally { await rm(root, { recursive: true, force: true }); }
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/peer-trust.test.ts b/lib/server/modules/ha/__tests__/peer-trust.test.ts
+index c6bfe53..75fd528 100644
+--- a/lib/server/modules/ha/__tests__/peer-trust.test.ts
++++ b/lib/server/modules/ha/__tests__/peer-trust.test.ts
+@@ -8,6 +8,10 @@ import { inspectPeerCertificate, NodeIdentityStore, type NodeIdentity } from "..
+ import { ClusterStateStore } from "../state-store";
+ import type { ClusterState } from "../state";
+ import { assessPreflight, type PreflightEvidence } from "../preflight";
++import { createAdmissionAcknowledgment, createAdmissionReceipt, verifyAdmissionReceipt } from "../admission-receipt";
++import { markerForState } from "../enrollment-marker";
++import type { JoinIntent } from "../join-intent";
++import { newStandaloneState } from "../state";
+ 
+ let root: string;
+ let directory: string;
+@@ -16,6 +20,7 @@ let stateStore: ClusterStateStore;
+ let state: ClusterState;
+ let scope: PairingScope;
+ let peer: NodeIdentity;
++let primaryIdentity: NodeIdentity;
+ 
+ beforeEach(async () => {
+   root = await mkdtemp(join(tmpdir(), "homeio-ha-trust-"));
+@@ -25,6 +30,7 @@ beforeEach(async () => {
+   stateStore = new ClusterStateStore(join(root, "state"));
+   const initial = await stateStore.initialize();
+   const primary = await new NodeIdentityStore(join(root, "primary")).initialize(initial.nodeId);
++  primaryIdentity = primary;
+   const primaryCert = inspectPeerCertificate(primary.certificate, initial.nodeId);
+   scope = { clusterId: randomUUID(), primaryNodeId: initial.nodeId, generation: 1, primaryCertificatePin: primaryCert.pin };
+   state = await stateStore.compareAndSwap(initial.revision, {
+@@ -82,12 +88,12 @@ describe("durable peer trust and approval", () => {
+     const restarted = new PairingStore(directory);
+     expect(await restarted.activeTrust(state)).toEqual([]);
+     await expect(restarted.issue(scope)).rejects.toMatchObject({ code: "conflict" });
+-    await expect(restarted.activateApproved(state, invitation.id)).rejects.toMatchObject({ code: "conflict" });
++    await expect(restarted.activateApproved(state, invitation.id, evidence(invitation.id))).rejects.toMatchObject({ code: "conflict" });
+     await admit();
+     const wrong = { ...state, membership: { ...state.membership!, members: [...state.membership!.members, randomUUID()] } };
+-    await expect(restarted.activateApproved(wrong, invitation.id)).rejects.toMatchObject({ code: "conflict" });
++    await expect(restarted.activateApproved(wrong, invitation.id, evidence(invitation.id))).rejects.toMatchObject({ code: "conflict" });
+     expect(await restarted.activeTrust(state)).toEqual([]);
+-    await restarted.activateApproved(state, invitation.id);
++    await restarted.activateApproved(state, invitation.id, evidence(invitation.id));
+     expect(await new PairingStore(directory).activeTrust(state)).toEqual([certificate]);
+     expect(await restarted.activeTrust({ ...state, membership: { ...state.membership!, generation: 1 } })).toEqual([]);
+     expect(await restarted.activeTrust({ ...state, membership: { ...state.membership!, members: [state.nodeId] } })).toEqual([]);
+@@ -114,12 +120,12 @@ describe("durable peer trust and approval", () => {
+     const { invitation, certificate } = await claim();
+     await store.stageApproval(state, scope.primaryCertificatePin, invitation.id, peer.certificate, evidence(invitation.id));
+     await admit();
+-    await store.activateApproved(state, invitation.id);
++    await store.activateApproved(state, invitation.id, evidence(invitation.id));
+     await expect(store.revoke(state, invitation.id, "0".repeat(64))).rejects.toMatchObject({ code: "conflict" });
+     await store.revoke(state, invitation.id, certificate.pin);
+     const restarted = new PairingStore(directory);
+     expect(await restarted.activeTrust(state)).toEqual([]);
+-    await expect(restarted.activateApproved(state, invitation.id)).rejects.toMatchObject({ code: "conflict" });
++    await expect(restarted.activateApproved(state, invitation.id, evidence(invitation.id))).rejects.toMatchObject({ code: "conflict" });
+     // Simulate a later explicit membership removal; actual removal workflow is
+     // a subsequent phase, not implemented by the trust ledger.
+     state = { ...state, membership: { ...state.membership!, generation: 3, members: [state.nodeId] } };
+@@ -148,7 +154,17 @@ describe("durable peer trust and approval", () => {
+     const first = await claim();
+     await store.stageApproval(state, scope.primaryCertificatePin, first.invitation.id, peer.certificate, evidence(first.invitation.id));
+     await admit();
+-    await store.activateApproved(state, first.invitation.id);
++    await store.activateApproved(state, first.invitation.id, evidence(first.invitation.id));
++    const receipt = await createAdmissionReceipt(state, primaryIdentity, store, first.invitation.id);
++    const intent: JoinIntent = {
++      status: "admission-received", invitationId: first.invitation.id, clusterId: scope.clusterId, primaryNodeId: scope.primaryNodeId,
++      sourceGeneration: scope.generation, primaryPin: scope.primaryCertificatePin, primaryCertificate: primaryIdentity.certificate,
++      nodeId: peer.nodeId, nodePin: first.certificate.pin, codeDigest: "0".repeat(64), endpoint: { host: "127.0.0.1", port: 9443 },
++      approvedPlanDigest: receipt.payload.preflightPlanDigest, receipt,
++    };
++    const standby = verifyAdmissionReceipt(receipt, intent, peer, { ...newStandaloneState(), nodeId: peer.nodeId }).standby;
++    const ack = createAdmissionAcknowledgment(intent, peer, standby, markerForState(standby));
++    await store.acknowledgeAdmission(state, primaryIdentity, receipt, ack, first.invitation.id);
+     await expect(store.activeTrust({ ...state, membership: { ...state.membership!, clusterId: randomUUID() } })).rejects.toMatchObject({ code: "conflict" });
+     await expect(store.issue({ ...scope, primaryNodeId: randomUUID() })).rejects.toMatchObject({ code: "conflict" });
+     scope = { ...scope, generation: 2 };
+@@ -156,7 +172,7 @@ describe("durable peer trust and approval", () => {
+     const second = await claim();
+     await store.stageApproval(state, scope.primaryCertificatePin, second.invitation.id, peer.certificate, evidence(second.invitation.id));
+     await admit();
+-    await store.activateApproved(state, second.invitation.id);
++    await store.activateApproved(state, second.invitation.id, evidence(second.invitation.id));
+     expect(await store.activeTrust(state)).toHaveLength(2);
+   });
+ });
+diff --git a/lib/server/modules/ha/__tests__/private-path-selector.test.ts b/lib/server/modules/ha/__tests__/private-path-selector.test.ts
+new file mode 100644
+index 0000000..bad0458
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/private-path-selector.test.ts
+@@ -0,0 +1,48 @@
++import { describe, expect, it } from "vitest";
++import { PrivatePathSelector } from "../private-path-selector";
++
++const lan = { id: "lan", kind: "lan", endpoint: { host: "192.168.10.2", port: 9443 } };
++const tail = { id: "tail", kind: "tailscale", endpoint: { host: "100.100.10.2", port: 9443 } };
++
++describe("on-demand private peer paths", () => {
++  it("prefers LAN, falls back on a transport failure and retries LAN only after cooldown", async () => {
++    let now = 10;
++    const selector = new PrivatePathSelector([tail, lan], () => now);
++    const calls: string[] = [];
++    let lanAvailable = false;
++    const probe = async (path: { id: string }) => {
++      calls.push(path.id);
++      return path.id === "lan" && !lanAvailable ? "unreachable" as const : "reachable" as const;
++    };
++    const signal = new AbortController().signal;
++    expect((await selector.choose(probe, signal)).id).toBe("tail");
++    expect(calls).toEqual(["lan", "tail"]);
++    calls.length = 0;
++    expect((await selector.choose(probe, signal)).id).toBe("tail");
++    expect(calls).toEqual(["tail"]);
++    now += 1001;
++    lanAvailable = true;
++    expect((await selector.choose(probe, signal)).id).toBe("lan");
++  });
++
++  it("never hides identity or scope mismatch via fallback and rejects public/duplicate endpoints", async () => {
++    const selector = new PrivatePathSelector([lan, tail]);
++    const calls: string[] = [];
++    await expect(selector.choose(async path => { calls.push(path.id); return "identity-mismatch"; }, new AbortController().signal)).rejects.toMatchObject({ code: "conflict" });
++    expect(calls).toEqual(["lan"]);
++    expect(() => new PrivatePathSelector([lan, { ...tail, endpoint: lan.endpoint }])).toThrow("HA state: invalid");
++    expect(() => new PrivatePathSelector([{ ...lan, endpoint: { host: "8.8.8.8", port: 9443 } }])).toThrow("HA state: invalid");
++  });
++
++  it("does not run two concurrent selectors or continue after cancellation", async () => {
++    const selector = new PrivatePathSelector([lan, tail]);
++    const controller = new AbortController();
++    const running = selector.choose((_path, signal) => new Promise((_resolve, reject) => {
++      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
++    }), controller.signal);
++    await expect(selector.choose(async () => "reachable", new AbortController().signal)).rejects.toMatchObject({ code: "busy" });
++    controller.abort();
++    await expect(running).rejects.toMatchObject({ name: "AbortError" });
++    expect((await selector.choose(async () => "reachable", new AbortController().signal)).id).toBe("lan");
++  });
++});
+diff --git a/lib/server/modules/ha/admission-receipt.ts b/lib/server/modules/ha/admission-receipt.ts
+new file mode 100644
+index 0000000..f91538c
+--- /dev/null
++++ b/lib/server/modules/ha/admission-receipt.ts
+@@ -0,0 +1,191 @@
++import "server-only";
++
++import { createHash, sign, verify, X509Certificate } from "node:crypto";
++import { z } from "zod";
++import { inspectPeerCertificate, type NodeIdentity, type PeerCertificate } from "./node-identity";
++import type { PairingStore, PeerGrant } from "./pairing";
++import { markerForState, parseEnrollmentMarker } from "./enrollment-marker";
++import type { JoinIntent } from "./join-intent";
++import { ClusterStateError, parseClusterState, type ClusterState } from "./state";
++
++const id = z.uuid();
++const digest = z.string().regex(/^[a-f0-9]{64}$/);
++const counter = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
++const millis = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
++const MAX_RECEIPT_LIFETIME = 120_000;
++const rosterEntry = z.strictObject({
++  grantId: id, nodeId: id, certificate: z.string().max(4096), pin: digest,
++  publicKey: z.string().regex(/^[A-Za-z0-9_-]{59}$/),
++});
++const payloadSchema = z.strictObject({
++  version: z.literal(1), invitationId: id, clusterId: id, primaryNodeId: id, primaryPin: digest,
++  targetNodeId: id, targetPin: digest, sourceGeneration: counter, generation: counter,
++  sourceMembership: digest, preflightPlanDigest: digest, preflightMeasurementDigest: digest,
++  issuedAt: millis, expiresAt: millis, roster: z.array(rosterEntry).min(2).max(33),
++});
++const receiptSchema = z.strictObject({
++  payload: payloadSchema, signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/),
++});
++export type AdmissionReceipt = z.infer<typeof receiptSchema>;
++export type AdmissionRosterEntry = z.infer<typeof rosterEntry>;
++
++function conflict(): never { throw new ClusterStateError("conflict"); }
++export function parseAdmissionReceipt(input: unknown): AdmissionReceipt {
++  const result = receiptSchema.safeParse(input);
++  if (!result.success) throw new ClusterStateError("invalid");
++  return result.data;
++}
++function signedBytes(payload: AdmissionReceipt["payload"]): Buffer {
++  return Buffer.from(JSON.stringify(["homeio/ha/admission-receipt/v1", payload]), "utf8");
++}
++function receiptSignature(receipt: AdmissionReceipt, certificate: string): boolean {
++  const signature = Buffer.from(receipt.signature, "base64url");
++  return signature.length === 64 && signature.toString("base64url") === receipt.signature &&
++    verify(null, signedBytes(receipt.payload), new X509Certificate(certificate).publicKey, signature);
++}
++function freshReceipt(payload: AdmissionReceipt["payload"]): boolean {
++  const now = Date.now();
++  return payload.issuedAt <= now + 30_000 && now < payload.expiresAt && payload.expiresAt > payload.issuedAt &&
++    payload.expiresAt - payload.issuedAt <= MAX_RECEIPT_LIFETIME;
++}
++function memberDigest(members: readonly string[]): string {
++  return createHash("sha256").update(JSON.stringify([...members].sort()), "utf8").digest("hex");
++}
++
++/** Sign ONLY an active, exact-generation locally approved membership decision.
++ * The coordinator must independently enforce the boot marker and fencing before
++ * writing membership/activating trust. This function does not change state. */
++export async function createAdmissionReceipt(stateInput: unknown, local: NodeIdentity, pairing: PairingStore, invitationId: string): Promise<AdmissionReceipt> {
++  const state = parseClusterState(stateInput);
++  if (state.role !== "primary" || !state.membership || state.operation || local.nodeId !== state.nodeId) conflict();
++  const { grant, roster } = await pairing.admissionSnapshot(state, invitationId);
++  const primary = inspectPeerCertificate(local.certificate, local.nodeId);
++  const members = [...roster, { grantId: state.membership.clusterId, ...primary }].sort((a, b) => a.nodeId.localeCompare(b.nodeId));
++  if (new Set(members.map(member => member.grantId)).size !== members.length) conflict();
++  const now = Date.now();
++  const payload = payloadSchema.parse({
++    version: 1, invitationId, clusterId: state.membership.clusterId, primaryNodeId: state.nodeId, primaryPin: primary.pin,
++    targetNodeId: grant.peer.nodeId, targetPin: grant.peer.pin, sourceGeneration: grant.sourceGeneration,
++    generation: state.membership.generation, sourceMembership: grant.sourceMembership,
++    preflightPlanDigest: grant.preflightPlanDigest, preflightMeasurementDigest: grant.preflightMeasurementDigest,
++    issuedAt: now, expiresAt: now + MAX_RECEIPT_LIFETIME, roster: members,
++  });
++  return { payload, signature: sign(null, signedBytes(payload), local.privateKey).toString("base64url") };
++}
++
++function checkedRoster(payload: AdmissionReceipt["payload"]): PeerCertificate[] {
++  const result: PeerCertificate[] = [];
++  const ids = new Set<string>(), pins = new Set<string>(), keys = new Set<string>(), grants = new Set<string>();
++  for (const entry of payload.roster) {
++    const cert = inspectPeerCertificate(entry.certificate, entry.nodeId);
++    if (cert.pin !== entry.pin || cert.publicKey !== entry.publicKey || ids.has(cert.nodeId) ||
++        pins.has(cert.pin) || keys.has(cert.publicKey) || grants.has(entry.grantId)) conflict();
++    ids.add(cert.nodeId); pins.add(cert.pin); keys.add(cert.publicKey); grants.add(entry.grantId);
++    result.push(cert);
++  }
++  if (memberDigest(result.filter(peer => peer.nodeId !== payload.targetNodeId).map(peer => peer.nodeId)) !== payload.sourceMembership) conflict();
++  return result;
++}
++
++function assertIntentScope(payload: AdmissionReceipt["payload"], intent: JoinIntent, local: NodeIdentity, state: ClusterState) {
++  if ((intent.status !== "claimed" && intent.status !== "claiming" && intent.status !== "admission-received") ||
++      state.nodeId !== local.nodeId || local.nodeId !== intent.nodeId ||
++      payload.invitationId !== intent.invitationId || payload.clusterId !== intent.clusterId ||
++      payload.primaryNodeId !== intent.primaryNodeId || payload.primaryPin !== intent.primaryPin ||
++      payload.targetNodeId !== intent.nodeId || payload.targetPin !== intent.nodePin ||
++      payload.sourceGeneration !== intent.sourceGeneration || payload.generation !== intent.sourceGeneration + 1 ||
++      !intent.approvedPlanDigest || payload.preflightPlanDigest !== intent.approvedPlanDigest || !freshReceipt(payload)) conflict();
++}
++
++function matchingStandby(state: ClusterState, membership: NonNullable<ClusterState["membership"]>): ClusterState {
++  if (state.role === "standalone") return parseClusterState({ ...state, role: "standby", revision: state.revision + 1, membership });
++  if (state.role === "standby" && state.membership && !state.operation &&
++      state.membership.clusterId === membership.clusterId && state.membership.generation === membership.generation &&
++      state.membership.primaryNodeId === membership.primaryNodeId &&
++      memberDigest(state.membership.members) === memberDigest(membership.members)) return state;
++  return conflict();
++}
++
++/** Verify the exact primary pinned by the join code, local certificate, local
++ * admin preflight plan consent, receipt freshness, signature and roster.
++ * Return a proposed standby state only. Never writes a store or starts apps.
++ * An interrupted admission may reconcile an already recorded identical standby
++ * state; a newer membership or any primary role must not be rolled back. */
++export function verifyAdmissionReceipt(receiptInput: unknown, intent: JoinIntent, local: NodeIdentity, stateInput: unknown): {
++  receipt: AdmissionReceipt; standby: ClusterState; roster: AdmissionRosterEntry[];
++} {
++  const receipt = parseAdmissionReceipt(receiptInput);
++  const { payload } = receipt;
++  const state = parseClusterState(stateInput);
++  assertIntentScope(payload, intent, local, state);
++
++  const primary = inspectPeerCertificate(intent.primaryCertificate, intent.primaryNodeId);
++  const own = inspectPeerCertificate(local.certificate, local.nodeId);
++  if (primary.pin !== intent.primaryPin || own.pin !== intent.nodePin) conflict();
++  if (!receiptSignature(receipt, primary.certificate)) conflict();
++
++  const roster = checkedRoster(payload);
++  const sender = roster.find(peer => peer.nodeId === primary.nodeId);
++  const target = roster.find(peer => peer.nodeId === own.nodeId);
++  if (!sender || !target || sender.certificate !== primary.certificate || target.certificate !== own.certificate ||
++      !payload.roster.some(entry => entry.nodeId === own.nodeId && entry.grantId === intent.invitationId)) conflict();
++  const membership = { clusterId: payload.clusterId, primaryNodeId: primary.nodeId,
++    generation: payload.generation, members: roster.map(peer => peer.nodeId) };
++  const standby = matchingStandby(state, membership);
++  return { receipt, standby, roster: payload.roster };
++}
++
++const acknowledgmentSchema = z.strictObject({
++  version: z.literal(1), invitationId: id, clusterId: id, generation: counter, nodeId: id,
++  receiptDigest: digest, signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/),
++});
++export type AdmissionAcknowledgment = z.infer<typeof acknowledgmentSchema>;
++function receiptDigest(receipt: AdmissionReceipt): string {
++  return createHash("sha256").update(JSON.stringify(["homeio/ha/receipt-hash/v1", receipt]), "utf8").digest("hex");
++}
++function ackBytes(ack: Omit<AdmissionAcknowledgment, "signature">): Buffer {
++  return Buffer.from(JSON.stringify(["homeio/ha/admission-ack/v1", ack.version, ack.invitationId,
++    ack.clusterId, ack.generation, ack.nodeId, ack.receiptDigest]), "utf8");
++}
++
++/** The receiver acknowledges only after its exact standby state, enrollment
++ * anchor and signed receipt have been persisted. The local runtime guard
++ * still must independently enforce actual isolation; this is not fencing. */
++export function createAdmissionAcknowledgment(intent: JoinIntent, local: NodeIdentity, stateInput: unknown, markerInput: unknown): AdmissionAcknowledgment {
++  const state = parseClusterState(stateInput);
++  if (state.role !== "standby" || intent.status !== "admission-received" || !intent.receipt ||
++      JSON.stringify(parseEnrollmentMarker(markerInput)) !== JSON.stringify(markerForState(state))) conflict();
++  const { receipt } = verifyAdmissionReceipt(intent.receipt, intent, local, state);
++  const payload = receipt.payload;
++  const ack = { version: 1 as const, invitationId: payload.invitationId, clusterId: payload.clusterId,
++    generation: payload.generation, nodeId: state.nodeId, receiptDigest: receiptDigest(receipt) };
++  return { ...ack, signature: sign(null, ackBytes(ack), local.privateKey).toString("base64url") };
++}
++
++function assertReceiptGrant(payload: AdmissionReceipt["payload"], state: ClusterState, grant: PeerGrant) {
++  if (!state.membership) conflict();
++  if (payload.invitationId !== grant.invitationId || payload.targetNodeId !== grant.peer.nodeId ||
++      payload.targetPin !== grant.peer.pin || payload.sourceGeneration !== grant.sourceGeneration ||
++      payload.preflightPlanDigest !== grant.preflightPlanDigest || payload.preflightMeasurementDigest !== grant.preflightMeasurementDigest ||
++      payload.clusterId !== state.membership.clusterId || payload.generation !== state.membership.generation ||
++      memberDigest(payload.roster.map(peer => peer.nodeId)) !== memberDigest(state.membership.members)) conflict();
++}
++
++/** Verify both signatures and exact active grant/current membership. The
++ * future RPC route must ALSO authenticate the actual TLS peer. */
++export function verifyAdmissionAcknowledgment(receiptInput: unknown, ackInput: unknown, local: NodeIdentity, state: ClusterState, grant: PeerGrant): void {
++  const receipt = parseAdmissionReceipt(receiptInput);
++  const parsed = acknowledgmentSchema.safeParse(ackInput);
++  if (!parsed.success) conflict();
++  const ack = parsed.data, { payload } = receipt;
++  const primary = inspectPeerCertificate(local.certificate, local.nodeId);
++  if (state.role !== "primary" || !state.membership || state.operation || state.nodeId !== local.nodeId ||
++      payload.primaryNodeId !== local.nodeId || payload.primaryPin !== primary.pin || !freshReceipt(payload) ||
++      !receiptSignature(receipt, primary.certificate)) conflict();
++  assertReceiptGrant(payload, state, grant);
++  if (ack.invitationId !== payload.invitationId || ack.clusterId !== payload.clusterId || ack.generation !== payload.generation ||
++      ack.nodeId !== grant.peer.nodeId || ack.receiptDigest !== receiptDigest(receipt)) conflict();
++  const signature = Buffer.from(ack.signature, "base64url");
++  if (signature.length !== 64 || signature.toString("base64url") !== ack.signature ||
++      !verify(null, ackBytes(ack), new X509Certificate(grant.peer.certificate).publicKey, signature)) conflict();
++}
+diff --git a/lib/server/modules/ha/join-intent.ts b/lib/server/modules/ha/join-intent.ts
+index 9451166..51de24d 100644
+--- a/lib/server/modules/ha/join-intent.ts
++++ b/lib/server/modules/ha/join-intent.ts
+@@ -8,18 +8,21 @@ import { LocalRecordStore } from "./local-record";
+ import { inspectPeerCertificate, type NodeIdentity } from "./node-identity";
+ import { parsePrivateEndpoint, type PrivateEndpoint } from "./private-endpoint";
+ import { ClusterStateError, parseClusterState } from "./state";
++import { verifyPreflightApproval } from "./preflight";
++import { parseAdmissionReceipt, verifyAdmissionReceipt, type AdmissionReceipt } from "./admission-receipt";
+ 
+ const id = z.uuid();
+ const digest = z.string().regex(/^[a-f0-9]{64}$/);
+ const intentSchema = z.strictObject({
+-  status: z.enum(["prepared", "claiming", "claimed"]),
++  status: z.enum(["prepared", "claiming", "claimed", "admission-received"]),
+   invitationId: id, clusterId: id, primaryNodeId: id,
+   sourceGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+   primaryPin: digest, primaryCertificate: z.string().max(4096),
+   nodeId: id, nodePin: digest, codeDigest: digest,
+-  endpoint: z.unknown(),
++  endpoint: z.unknown(), approvedPlanDigest: digest.nullable(), receipt: z.unknown().nullable(),
+ });
+-type Intent = Omit<z.infer<typeof intentSchema>, "endpoint"> & { endpoint: PrivateEndpoint };
++export type JoinIntent = Omit<z.infer<typeof intentSchema>, "endpoint" | "receipt"> & { endpoint: PrivateEndpoint; receipt: AdmissionReceipt | null };
++type Intent = JoinIntent;
+ type Record = { version: 1; intent: Intent | null };
+ const recordSchema = z.strictObject({ version: z.literal(1), intent: intentSchema.nullable() });
+ 
+@@ -30,7 +33,10 @@ function parseRecord(value: unknown): Record {
+   const intent = parsed.data.intent;
+   if (!intent) return { version: 1, intent: null };
+   if (intent.primaryNodeId === intent.nodeId) conflict();
+-  return { version: 1, intent: { ...intent, endpoint: parsePrivateEndpoint(intent.endpoint) } };
++  if ((intent.status === "admission-received") !== (intent.receipt !== null) ||
++      (intent.receipt !== null && intent.approvedPlanDigest === null)) conflict();
++  return { version: 1, intent: { ...intent, endpoint: parsePrivateEndpoint(intent.endpoint),
++    receipt: intent.receipt === null ? null : parseAdmissionReceipt(intent.receipt) } };
+ }
+ 
+ function forCode(code: unknown, local: NodeIdentity, stateInput: unknown): Intent {
+@@ -46,7 +52,7 @@ function forCode(code: unknown, local: NodeIdentity, stateInput: unknown): Inten
+     primaryCertificate: decoded.certificate, nodeId: local.nodeId,
+     nodePin: inspectPeerCertificate(local.certificate, local.nodeId).pin,
+     codeDigest: createHash("sha256").update(code as string, "utf8").digest("hex"),
+-    endpoint: decoded.endpoint,
++    endpoint: decoded.endpoint, approvedPlanDigest: null, receipt: null,
+   };
+ }
+ 
+@@ -93,6 +99,33 @@ export class JoinIntentStore {
+       return { version: 1, intent: { ...previous.intent, status: "claimed" } };
+     });
+   }
++  /** Trusted local-admin consent after reviewing an authenticated preflight
++   * report. This never creates membership. Unknown claim outcomes still need
++   * authenticated primary evidence before this workflow is invoked. */
++  async approvePreflight(invitationId: string, evidence: unknown): Promise<void> {
++    await this.record.update(previous => {
++      const intent = previous.intent;
++      if (!intent || intent.invitationId !== invitationId ||
++          (intent.status !== "claimed" && intent.status !== "claiming")) conflict();
++      const approval = verifyPreflightApproval(evidence, {
++        invitationId, clusterId: intent.clusterId, primaryNodeId: intent.primaryNodeId,
++        targetNodeId: intent.nodeId, generation: intent.sourceGeneration,
++      });
++      return { version: 1, intent: { ...intent, approvedPlanDigest: approval.planDigest } };
++    });
++  }
++
++  /** Persist the exact verified receipt before writing membership. Crash
++   * recovery can verify it again or request a fresh signed receipt; no local
++   * state or workload is changed by storing it. */
++  async saveAdmission(receipt: unknown, local: NodeIdentity, state: unknown): Promise<void> {
++    await this.record.update(previous => {
++      if (!previous.intent) conflict();
++      const verified = verifyAdmissionReceipt(receipt, previous.intent, local, state);
++      return { version: 1, intent: { ...previous.intent, status: "admission-received", receipt: verified.receipt } };
++    });
++  }
++
+   /** Only unsent intents can be discarded locally. An uncertain/claimed
+    * intent needs explicit primary-side reconciliation, not local reset. */
+   async cancelUnsent(invitationId: string): Promise<void> {
+diff --git a/lib/server/modules/ha/pairing.ts b/lib/server/modules/ha/pairing.ts
+index a4832ae..144bd79 100644
+--- a/lib/server/modules/ha/pairing.ts
++++ b/lib/server/modules/ha/pairing.ts
+@@ -8,6 +8,9 @@ import { LocalRecordStore } from "./local-record";
+ import { ClusterStateError, parseClusterState, type ClusterState } from "./state";
+ import { bindPairedCertificate, inspectPeerCertificate, type PeerCertificate } from "./node-identity";
+ import { verifyPreflightApproval } from "./preflight";
++import { verifyAdmissionReceipt, verifyAdmissionAcknowledgment, type AdmissionRosterEntry } from "./admission-receipt";
++import type { JoinIntent } from "./join-intent";
++import type { NodeIdentity } from "./node-identity";
+ 
+ const MAX_TTL_MS = 10 * 60_000;
+ const id = z.uuid();
+@@ -73,6 +76,7 @@ const grantSchema = z.strictObject({
+   sourceMembership: hex,
+   preflightPlanDigest: hex,
+   preflightMeasurementDigest: hex,
++  admissionAcknowledged: z.boolean(),
+ });
+ const retiredSchema = z.strictObject({
+   invitationId: id, nodeId: id, pin: hex, publicKey,
+@@ -100,9 +104,10 @@ const ledgerSchema = z.strictObject({
+       new Set(entries.map(entry => entry.publicKey)).size !== entries.length ||
+       new Set(ledger.grants.map(grant => grant.peer.nodeId)).size !== ledger.grants.length ||
+       entries.some(entry => entry.nodeId === ledger.binding!.localNodeId) ||
+-      ledger.grants.filter(grant => grant.status === "staged").length > 1 ||
++      ledger.grants.filter(grant => !grant.admissionAcknowledged).length > 1 ||
++      ledger.grants.some(grant => grant.status === "staged" && grant.admissionAcknowledged) ||
+       ledger.retired.length + ledger.grants.length > MAX_RETIRED ||
+-      (ledger.grants.some(grant => grant.status === "staged") && ledger.session.status !== "empty")) invalid();
++      (ledger.grants.some(grant => !grant.admissionAcknowledged) && ledger.session.status !== "empty")) invalid();
+ });
+ 
+ export type PairingScope = z.infer<typeof scopeSchema>;
+@@ -219,7 +224,7 @@ export class PairingStore {
+           previous.binding.localNodeId !== binding.localNodeId)) conflict();
+       const session = previous.session;
+       if (previous.grants.length >= MAX_PEERS || previous.retired.length + previous.grants.length >= MAX_RETIRED ||
+-          previous.grants.some(grant => grant.status === "staged") ||
++          previous.grants.some(grant => !grant.admissionAcknowledged) ||
+           session.status === "pending" || (session.status === "issued" &&
+           (issuedAt < session.invitation.issuedAt || issuedAt < session.invitation.expiresAt))) conflict();
+       return { ...previous, binding, session: { status: "issued", invitation, tokenDigest: digest(decode(token, 32)).toString("hex") } };
+@@ -302,7 +307,7 @@ export class PairingStore {
+       const grant: PeerGrant = {
+         status: "staged", invitationId, peer, sourceGeneration: scope.generation,
+         sourceMembership: membershipDigest(state.membership!.members),
+-        preflightPlanDigest: approval.planDigest, preflightMeasurementDigest: approval.measurementDigest,
++        preflightPlanDigest: approval.planDigest, preflightMeasurementDigest: approval.measurementDigest, admissionAcknowledged: false,
+       };
+       return { ...previous, session: { status: "empty" }, grants: [...previous.grants, grant] };
+     });
+@@ -312,7 +317,7 @@ export class PairingStore {
+   /** Complete only after exactly this single peer was admitted in the next
+    * durable membership generation. Any crash before this step denies access.
+    * No write to cluster membership is performed by these primitives. */
+-  async activateApproved(stateInput: unknown, invitationId: string): Promise<void> {
++  async activateApproved(stateInput: unknown, invitationId: string, evidence: unknown): Promise<void> {
+     const state = parseClusterState(stateInput);
+     parse(id, invitationId);
+     await this.record.update(previous => {
+@@ -323,8 +328,78 @@ export class PairingStore {
+           !state.membership.members.includes(grant.peer.nodeId) ||
+           membershipDigest(state.membership.members.filter(member => member !== grant.peer.nodeId)) !== grant.sourceMembership) conflict();
+       inspectPeerCertificate(grant.peer.certificate, grant.peer.nodeId);
++      const approval = verifyPreflightApproval(evidence, {
++        invitationId, clusterId: state.membership.clusterId, primaryNodeId: state.nodeId,
++        generation: grant.sourceGeneration, targetNodeId: grant.peer.nodeId,
++      });
++      if (approval.planDigest !== grant.preflightPlanDigest) conflict();
++      return { ...previous, grants: previous.grants.map(item =>
++        item.invitationId === invitationId ? { ...item, status: "active", preflightMeasurementDigest: approval.measurementDigest } : item) };
++    });
++  }
++
++  /** Snapshot exact active admission and complete current roster for a signed
++   * receipt. Missing/revoked members or a newer generation require explicit
++   * reconciliation, not an incomplete roster or a reconstructed decision. */
++  async admissionSnapshot(stateInput: unknown, invitationId: string): Promise<{ grant: PeerGrant; roster: AdmissionRosterEntry[] }> {
++    const state = parseClusterState(stateInput);
++    const current = await this.record.load();
++    const grant = current.grants.find(item => item.invitationId === invitationId);
++    if (!matchesBinding(current, state) || state.role !== "primary" || state.operation ||
++        !state.membership || !grant || grant.status !== "active" ||
++        state.membership.generation !== grant.sourceGeneration + 1 ||
++        !state.membership.members.includes(grant.peer.nodeId) ||
++        membershipDigest(state.membership.members.filter(member => member !== grant.peer.nodeId)) !== grant.sourceMembership) conflict();
++    const roster = state.membership.members.filter(member => member !== state.nodeId).map(member => {
++      const entry = current.grants.find(item => item.status === "active" && item.peer.nodeId === member &&
++        item.sourceGeneration < state.membership!.generation);
++      if (!entry) return conflict();
++      const peer = inspectPeerCertificate(entry.peer.certificate, member);
++      if (peer.pin !== entry.peer.pin || peer.publicKey !== entry.peer.publicKey) conflict();
++      return { grantId: entry.invitationId, ...peer };
++    });
++    return { grant, roster };
++  }
++
++  /** Install only an exact signed roster after the receiving host has recorded
++   * the identical standby membership. Native startup guard/isolation must
++   * already be enforced by the future coordinator. Never overwrites an
++   * existing altered or revoked ledger. */
++  async installReceivedTrust(receipt: unknown, intent: JoinIntent, local: NodeIdentity, stateInput: unknown): Promise<void> {
++    const state = parseClusterState(stateInput);
++    if (state.role !== "standby" || intent.status !== "admission-received" || !intent.receipt) conflict();
++    const verified = verifyAdmissionReceipt(receipt, intent, local, state);
++    if (JSON.stringify(verified.receipt) !== JSON.stringify(intent.receipt)) conflict();
++    const payload = verified.receipt.payload;
++    const grants: PeerGrant[] = verified.roster.filter(entry => entry.nodeId !== state.nodeId).map(entry => ({
++      status: "active", invitationId: entry.grantId, peer: {
++        nodeId: entry.nodeId, pin: entry.pin, certificate: entry.certificate, publicKey: entry.publicKey,
++      }, sourceGeneration: payload.sourceGeneration, sourceMembership: payload.sourceMembership,
++      preflightPlanDigest: payload.preflightPlanDigest, preflightMeasurementDigest: payload.preflightMeasurementDigest, admissionAcknowledged: true,
++    }));
++    const binding = { clusterId: payload.clusterId, localNodeId: state.nodeId };
++    await this.record.update(previous => {
++      if (previous.binding) {
++        if (previous.binding.clusterId !== binding.clusterId || previous.binding.localNodeId !== binding.localNodeId ||
++            previous.retired.length || previous.session.status !== "empty" ||
++            JSON.stringify(previous.grants) !== JSON.stringify(grants)) conflict();
++        return previous;
++      }
++      return { ...previous, binding, grants };
++    });
++  }
++
++  /** Do not issue further invitations until the prior admitted standby has
++   * acknowledged the signed receipt, or its trust has been explicitly revoked.
++   * This does not authorize protected workload writes. */
++  async acknowledgeAdmission(stateInput: unknown, local: NodeIdentity, receipt: unknown, acknowledgment: unknown, invitationId: string): Promise<void> {
++    const state = parseClusterState(stateInput);
++    await this.record.update(previous => {
++      const grant = previous.grants.find(item => item.invitationId === invitationId);
++      if (!matchesBinding(previous, state) || !grant || grant.status !== "active") conflict();
++      verifyAdmissionAcknowledgment(receipt, acknowledgment, local, state, grant);
+       return { ...previous, grants: previous.grants.map(item =>
+-        item.invitationId === invitationId ? { ...item, status: "active" } : item) };
++        item.invitationId === invitationId ? { ...item, admissionAcknowledged: true } : item) };
+     });
+   }
+ 
+diff --git a/lib/server/modules/ha/private-path-selector.ts b/lib/server/modules/ha/private-path-selector.ts
+new file mode 100644
+index 0000000..9255c63
+--- /dev/null
++++ b/lib/server/modules/ha/private-path-selector.ts
+@@ -0,0 +1,79 @@
++import "server-only";
++
++import { z } from "zod";
++import { parsePrivateEndpoint, type PrivateEndpoint } from "./private-endpoint";
++import { ClusterStateError } from "./state";
++
++const pathSchema = z.strictObject({
++  id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/),
++  kind: z.enum(["lan", "tailscale", "vpn"]),
++  endpoint: z.unknown(),
++});
++export type PeerPath = Omit<z.infer<typeof pathSchema>, "endpoint"> & { endpoint: PrivateEndpoint };
++export type ProbeResult = "reachable" | "unreachable" | "identity-mismatch" | "scope-mismatch";
++type Failure = { failures: number; retryAt: number };
++const preference = { lan: 0, tailscale: 1, vpn: 2 };
++
++function parsePaths(input: unknown): PeerPath[] {
++  const result = z.array(pathSchema).min(1).max(4).safeParse(input);
++  if (!result.success) throw new ClusterStateError("invalid");
++  const paths = result.data.map(path => ({ ...path, endpoint: parsePrivateEndpoint(path.endpoint) }));
++  if (new Set(paths.map(path => path.id)).size !== paths.length ||
++      new Set(paths.map(path => `${path.endpoint.host}|${path.endpoint.port}`)).size !== paths.length) {
++    throw new ClusterStateError("invalid");
++  }
++  return paths.sort((a, b) => preference[a.kind] - preference[b.kind]);
++}
++
++/** No background polling, DNS or discovery. Probe only on demand, in preferred
++ * LAN -> existing Tailscale -> private VPN order. A verified identity/scope
++ * mismatch halts rather than being hidden by fallback. The probe adapter must
++ * honor cancellation and use actual pinned mTLS + fresh membership checks.
++ * Selection is routing only; each operation still needs authorization.
++ * Never retry a possibly committed non-idempotent operation on another path. */
++export class PrivatePathSelector {
++  private readonly paths: PeerPath[];
++  private readonly failures = new Map<string, Failure>();
++  private busy = false;
++
++  constructor(input: unknown, private readonly now: () => number = () => performance.now()) {
++    this.paths = parsePaths(input);
++  }
++
++  async choose(probe: (path: PeerPath, signal: AbortSignal) => Promise<ProbeResult>, signal: AbortSignal): Promise<PeerPath> {
++    if (this.busy) throw new ClusterStateError("busy");
++    this.busy = true;
++    try {
++      for (const path of this.paths) {
++        signal.throwIfAborted();
++        if ((this.failures.get(path.id)?.retryAt ?? 0) > this.now()) continue;
++        const timeout = AbortSignal.timeout(3000);
++        const attempt = AbortSignal.any([signal, timeout]);
++        let result: ProbeResult;
++        try { result = await probe(path, attempt); }
++        catch (error) {
++          signal.throwIfAborted();
++          if (!timeout.aborted) throw error;
++          result = "unreachable";
++        }
++        signal.throwIfAborted();
++        if (timeout.aborted && result === "reachable") result = "unreachable";
++        if (result === "reachable") {
++          this.failures.delete(path.id);
++          return path;
++        }
++        if (result !== "unreachable") throw new ClusterStateError("conflict");
++        this.noteTransportFailure(path.id);
++      }
++      throw new ClusterStateError("missing");
++    } finally { this.busy = false; }
++  }
++
++  /** Call only for a definite transport failure. This schedules no timer;
++   * later demand-driven probes honor bounded exponential cooldown. */
++  noteTransportFailure(pathId: string): void {
++    if (!this.paths.some(path => path.id === pathId)) throw new ClusterStateError("invalid");
++    const failures = Math.min((this.failures.get(pathId)?.failures ?? 0) + 1, 6);
++    this.failures.set(pathId, { failures, retryAt: this.now() + Math.min(30_000, 1000 * 2 ** (failures - 1)) });
++  }
++}
