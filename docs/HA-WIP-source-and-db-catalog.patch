@@ -1,0 +1,916 @@
+diff --git a/docs/HA-PROGRESS.md b/docs/HA-PROGRESS.md
+index c73892a..9826b8f 100644
+--- a/docs/HA-PROGRESS.md
++++ b/docs/HA-PROGRESS.md
+@@ -169,3 +169,11 @@ Repository instructions read (AGENTS.md, doc/contributing.md, doc/conventions.md
+ ## Phase 8f — signed ordinary replica checkpoint receipt
+ - Actual Ed25519 signature over canonical entire checkpoint set, current source/target certificate pins, bounded 5-minute admission lifetime. Primary-only signing, standby-only verification with freshly read durable membership/marker/active trust, exact scope/approved plan/previous digest, actual signature and pin checks. Long-running transfer may resume an expired receipt only by matching exact digest loaded from an already-admitted local pending record and revalidating current trust/scope; never an HTTP bypass. Does not authorize promotion or post-quarantine final handoff, which needs explicit separately fenced protocol.
+ - 4/4 receipt+status tests passed (actual node certs, changed content, scope/history, revoked trust, stale marker, expiry/recovery), lint/full typecheck passed. Combined 96/96 HA tests across 25 files passed. No new dependencies or production runtime. Normal full precommit and prepush next, then publish. Actual verified source collection, metadata/DB adapters, authenticated file transport, workload/ingress/failover and real multi-host tests still required.
++
++## Phase 8g — native source inventory and verified local transfer
++- Native fixed Python3 helper, descriptor-relative no-follow/O_PATH traversal, actual SHA-256, canonical bounded private manifest spool, rate and capacity limits, explicit unsupported metadata rejection. TypeScript ingests bounded fatal-UTF8 lines and recomputes the typed manifest; source files read via validated descriptors and pass actual chunks through the existing rate gate into private SHA-256-verified staging. No production writes, no workload or peer network integration. Requires a quiesced source, approved disjoint roots and complete checkpoint verification; host-local staging alone does not grant ownership.
++- 106/106 HA and platform boundary tests across 27 suites passed, including real Python process, cancellation, source-byte transfer with multiple chunks/empty file, changed and symlink-substituted source rejection; targeted ESLint and full typecheck passed. Tests use disposable overlay filesystems; actual ext4/XFS, metadata adapters and Docker runtime packaging remain unverified.
++
++## Phase 7c — PostgreSQL catalog compatibility inventory
++- Fixed, bounded read-only repeatable-read Postgres catalog queries fingerprint reviewed Homeio table/column names, data types/defaults, constraints, indexes, triggers, migration ledger, server major, locale and extension compatibility. Exact existing table policy, unknown public relations and missing/empty ledger block. Does not read application rows, log catalog expressions, copy secrets, dump or restore databases.
++- 5/5 focused mocked-Postgres tests passed, targeted ESLint and full typecheck passed. No PostgreSQL server/client or Docker available in this executor: actual SQL and migration compatibility need a disposable real PostgreSQL integration test. Compatible catalog digests are only preflight evidence, never a restore authorization. Next: actual consistent dump/isolated restore, adapters, authenticated transport and runtime orchestration.
+diff --git a/lib/server/modules/ha/__tests__/database-inventory.test.ts b/lib/server/modules/ha/__tests__/database-inventory.test.ts
+new file mode 100644
+index 0000000..3510dcb
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/database-inventory.test.ts
+@@ -0,0 +1,64 @@
++import { getTableColumns, getTableName, is, Table } from "drizzle-orm";
++import { describe, expect, it, vi } from "vitest";
++import type { Pool } from "pg";
++import * as schema from "@/lib/server/db/schema";
++import { inspectHaDatabase } from "../database-inventory";
++
++const columns = Object.values(schema).filter(value => is(value, Table)).flatMap(table =>
++  Object.values(getTableColumns(table)).map(column => ({
++    table: getTableName(table), column: column.name, kind: "r", persistence: "p", fact: "[1,\"text\"]",
++  })));
++const facts = [{ fact: '["database",16,"UTF8"]' }, { fact: '["migration","test",1]' }];
++function fake(rows = columns, structure = facts) {
++  const query = vi.fn(async (sql: string) => {
++    if (sql.includes('AS "table"')) return { rows };
++    if (sql.includes(") items LIMIT")) return { rows: structure };
++    return { rows: [] };
++  });
++  const release = vi.fn();
++  const pool = { connect: async () => ({ query, release }) } as unknown as Pick<Pool, "connect">;
++  return { pool, query, release };
++}
++
++describe("HA local database catalog inventory", () => {
++  it("uses a read-only repeatable read transaction and deterministic digest", async () => {
++    const first = fake(), second = fake([...columns].reverse(), [...facts].reverse());
++    const one = await inspectHaDatabase(first.pool);
++    expect(one).toMatchObject({ tables: 31, columns: columns.length });
++    expect(await inspectHaDatabase(second.pool)).toEqual(one);
++    expect(first.query.mock.calls[0][0]).toBe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++    expect(first.query.mock.calls.at(-1)?.[0]).toBe("COMMIT");
++    expect(first.release).toHaveBeenCalledWith(false);
++  });
++
++  it("detects metadata and migration differences", async () => {
++    const first = await inspectHaDatabase(fake().pool);
++    const changed = columns.map((row, i) => i === 0 ? { ...row, fact: "[1,\"integer\"]" } : row);
++    expect((await inspectHaDatabase(fake(changed).pool)).digest).not.toBe(first.digest);
++    expect((await inspectHaDatabase(fake(columns, [facts[0], { fact: '["migration","different",1]' }]).pool)).digest).not.toBe(first.digest);
++  });
++
++  it("fails closed on unsupported or missing relations and disposes failed connections", async () => {
++    for (const rows of [columns.slice(1), [...columns, { ...columns[0], table: "unknown" }],
++      columns.map((row, i) => i === 0 ? { ...row, kind: "v" } : row)]) {
++      const db = fake(rows);
++      await expect(inspectHaDatabase(db.pool)).rejects.toMatchObject({ code: "conflict" });
++      expect(db.query.mock.calls.at(-1)?.[0]).toBe("ROLLBACK");
++      expect(db.release).toHaveBeenCalledWith(true);
++    }
++  });
++
++  it("rejects an empty migration ledger and a failed connection without exposing details", async () => {
++    await expect(inspectHaDatabase(fake(columns, [facts[0]]).pool)).rejects.toMatchObject({ code: "conflict" });
++    const pool = { connect: async () => { throw new Error("private connection"); } } as unknown as Pick<Pool, "connect">;
++    await expect(inspectHaDatabase(pool)).rejects.toMatchObject({ code: "conflict" });
++  });
++
++  it("sanitizes a catalog error and rolls back", async () => {
++    const db = fake();
++    db.query.mockRejectedValueOnce(new Error("private server detail"));
++    await expect(inspectHaDatabase(db.pool)).rejects.toMatchObject({ code: "conflict" });
++    expect(db.query.mock.calls.at(-1)?.[0]).toBe("ROLLBACK");
++    expect(db.release).toHaveBeenCalledWith(true);
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/source-inventory.test.ts b/lib/server/modules/ha/__tests__/source-inventory.test.ts
+new file mode 100644
+index 0000000..0360b09
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/source-inventory.test.ts
+@@ -0,0 +1,120 @@
++import { createHash, randomUUID } from "node:crypto";
++import { mkdtemp, mkdir, readFile, rm, symlink, writeFile, link, chmod } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { runHaInventory } from "@/lib/server/platform/ha-inventory";
++import { inspectManagedRoot } from "../storage-measure";
++import { stageSourceFile } from "../source-file";
++import { ReplicationBudget } from "../resource-budget";
++import { consumeSourceInventory } from "../source-inventory";
++import type { ManifestScope } from "../replica-manifest";
++
++let root: string, source: string, spool: string;
++const limits = { entries: 100, spoolBytes: 1024 * 1024, bytesPerSecond: 128 * 1024 * 1024, children: 100, reserveBytes: 0 };
++const scope: ManifestScope = { version: 1, clusterId: randomUUID(), generation: 1, sourceNodeId: randomUUID(), targetNodeId: randomUUID(),
++  checkpointId: randomUUID(), previousCheckpointDigest: null, planDigest: "a".repeat(64), datasetId: "files" };
++const signal = () => new AbortController().signal;
++beforeEach(async () => {
++  root = await mkdtemp(join(tmpdir(), "homeio-ha-source-"));
++  source = join(root, "source"); spool = join(root, "spool");
++  await mkdir(source, { mode: 0o700 }); await mkdir(spool, { mode: 0o700 });
++});
++afterEach(async () => { await rm(root, { recursive: true, force: true }); });
++async function run() { return runHaInventory(await inspectManagedRoot(source), await inspectManagedRoot(spool), limits, signal()); }
++async function consume(onEntry?: Parameters<typeof consumeSourceInventory>[0]["onEntry"]) {
++  return consumeSourceInventory({ spool: await inspectManagedRoot(spool), scope, signal: signal(), maxSpoolBytes: limits.spoolBytes, onEntry });
++}
++
++describe("native source manifest collection", () => {
++  it("runs the real fixed Python helper and streams validated source metadata and bytes", async () => {
++    const content = Buffer.from("test-only data");
++    await writeFile(join(source, "a"), content);
++    await mkdir(join(source, "nested"));
++    await writeFile(join(source, "nested", "empty"), "");
++    await run();
++    const descriptors: string[] = [];
++    const result = await consume(async (_entry, file) => { if (file) descriptors.push(file.sha256); });
++    expect(result).toMatchObject({ entries: 4, files: 2, bytes: content.length });
++    expect(descriptors[0]).toBe(createHash("sha256").update(content).digest("hex"));
++    const before = await readFile(join(spool, "manifest.ndjson"));
++    await expect(run()).rejects.toThrow("HA source inventory blocked");
++    expect(await readFile(join(spool, "manifest.ndjson"))).toEqual(before);
++  });
++
++  it("streams actual source bytes through the rate gate into verified private staging", async () => {
++    const data = Buffer.alloc(600 * 1024, 42);
++    await mkdir(join(source, "nested"));
++    await writeFile(join(source, "nested", "sample"), data);
++    await writeFile(join(source, "zero"), "");
++    const target = join(root, "target");
++    await mkdir(target, { mode: 0o700 });
++    await run();
++    const src = await inspectManagedRoot(source);
++    const result = await new ReplicationBudget(128 * 1024 * 1024).run(signal(), async () => {}, gate =>
++      consume(async (entry, file) => {
++        if (entry.kind !== "file" || !file) return;
++        await stageSourceFile({ root: src, entry, expected: file, directory: target, gate, signal: signal() });
++        expect(await readFile(join(target, "file-" + file.id))).toEqual(entry.bytes ? data : Buffer.alloc(0));
++      }));
++    expect(result).toMatchObject({ files: 2, bytes: data.length });
++  });
++
++  it("blocks a source changed or replaced by a symlink after inventory", async () => {
++    const path = join(source, "sample");
++    await writeFile(path, "before");
++    await run();
++    const target = join(root, "target");
++    await mkdir(target, { mode: 0o700 });
++    const src = await inspectManagedRoot(source);
++    const attempt = () => new ReplicationBudget().run(signal(), async () => {}, gate =>
++      consume(async (entry, file) => {
++        if (entry.kind === "file" && file) await stageSourceFile({ root: src, entry, expected: file, directory: target, gate, signal: signal() });
++      }));
++    await writeFile(path, "different");
++    await expect(attempt()).rejects.toThrow();
++    await rm(path);
++    await symlink(join(spool, "manifest.ndjson"), path);
++    await expect(attempt()).rejects.toThrow();
++  });
++
++  it("blocks unsupported links/special modes, wrong roots and insufficient reservation", async () => {
++    const file = join(source, "a");
++    await writeFile(file, "test");
++    await symlink(file, join(source, "symlink"));
++    await expect(run()).rejects.toThrow();
++    await rm(join(source, "symlink"));
++    await link(file, join(source, "hardlink"));
++    await expect(run()).rejects.toThrow();
++    await rm(join(source, "hardlink"));
++    await chmod(file, 0o4755);
++    await expect(run()).rejects.toThrow();
++    await chmod(file, 0o600);
++    const src = await inspectManagedRoot(source), dst = await inspectManagedRoot(spool);
++    await expect(runHaInventory(src, { ...dst, inode: "0" }, limits, signal())).rejects.toThrow();
++    await expect(runHaInventory(src, dst, { ...limits, reserveBytes: Number.MAX_SAFE_INTEGER }, signal())).rejects.toThrow();
++    await expect(readFile(join(spool, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++
++  it("cancels a slow inventory without publishing a manifest", async () => {
++    await writeFile(join(source, "large"), Buffer.alloc(2 * 1024 * 1024));
++    const src = await inspectManagedRoot(source), dst = await inspectManagedRoot(spool);
++    const controller = new AbortController();
++    const task = runHaInventory(src, dst, { ...limits, bytesPerSecond: 64 * 1024 }, controller.signal);
++    setTimeout(() => controller.abort(), 100);
++    await expect(task).rejects.toThrow();
++    await expect(readFile(join(spool, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++
++  it("rejects a changed manifest during ingestion and a truncated or oversized line", async () => {
++    await writeFile(join(source, "a"), "test");
++    await run();
++    const path = join(spool, "manifest.ndjson");
++    const original = await readFile(path);
++    await expect(consume(async () => { await writeFile(path, original); })).rejects.toMatchObject({ code: "conflict" });
++    await writeFile(path, original.subarray(0, original.length - 1));
++    await expect(consume()).rejects.toMatchObject({ code: "invalid" });
++    await writeFile(path, Buffer.alloc(20 * 1024, 65));
++    await expect(consume()).rejects.toMatchObject({ code: "invalid" });
++  });
++});
+diff --git a/lib/server/modules/ha/database-inventory.ts b/lib/server/modules/ha/database-inventory.ts
+new file mode 100644
+index 0000000..b8705ea
+--- /dev/null
++++ b/lib/server/modules/ha/database-inventory.ts
+@@ -0,0 +1,131 @@
++import "server-only";
++
++import { createHash } from "node:crypto";
++import type { Pool } from "pg";
++import { assertDataPolicyCoverage } from "./data-policy";
++import { ClusterStateError } from "./state";
++
++const MAX_ROWS = 2048;
++const MAX_FACT_BYTES = 8 * 1024;
++
++// Fixed catalog reads only. No application rows, connection secrets, dynamic
++// table identifiers or remote SQL. An unexpected public relation blocks HA.
++const COLUMNS = `
++  SELECT "table", "column", kind, persistence,
++    CASE WHEN octet_length(fact) <= ${MAX_FACT_BYTES} THEN fact END AS fact
++  FROM (
++  SELECT c.relname AS "table", a.attname AS "column",
++         c.relkind AS kind, c.relpersistence AS persistence,
++         jsonb_build_array(a.attnum, format_type(a.atttypid, a.atttypmod),
++           a.attnotnull, a.attidentity, a.attgenerated, co.collname, cn.nspname,
++           pg_get_expr(d.adbin, d.adrelid), c.relrowsecurity, c.relforcerowsecurity)::text AS fact
++  FROM pg_class c
++  JOIN pg_namespace n ON n.oid = c.relnamespace
++  LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
++  LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
++  LEFT JOIN pg_collation co ON co.oid = a.attcollation
++  LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace
++  WHERE n.nspname = 'public' AND c.relkind IN ('r','p','f','v','m')
++  ) attributes LIMIT ${MAX_ROWS + 1}
++`;
++
++const FACTS = `
++  SELECT CASE WHEN octet_length(fact) <= ${MAX_FACT_BYTES} THEN fact END AS fact FROM (
++    SELECT jsonb_build_array('database', current_setting('server_version_num')::int / 10000,
++      pg_encoding_to_char(encoding), datcollate, datctype, datlocprovider,
++      to_jsonb(d)->>'daticulocale', to_jsonb(d)->>'datlocale', datcollversion,
++      pg_database_collation_actual_version(oid))::text AS fact
++      FROM pg_database d WHERE datname = current_database()
++    UNION ALL
++    SELECT jsonb_build_array('extension', e.extname, e.extversion, n.nspname)::text
++      FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
++    UNION ALL
++    SELECT jsonb_build_array('constraint', c.relname, k.conname, pg_get_constraintdef(k.oid),
++      k.convalidated, k.condeferrable, k.condeferred)::text
++      FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
++      JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public'
++    UNION ALL
++    SELECT jsonb_build_array('index', c.relname, pg_get_indexdef(i.indexrelid),
++      i.indisvalid, i.indisready)::text
++      FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
++      JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public'
++    UNION ALL
++    SELECT jsonb_build_array('trigger', c.relname, t.tgname, t.tgenabled,
++      pg_get_triggerdef(t.oid))::text
++      FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
++      JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND NOT t.tgisinternal
++    UNION ALL
++    SELECT jsonb_build_array('migration', hash, created_at)::text
++      FROM drizzle.__drizzle_migrations
++  ) items LIMIT ${MAX_ROWS + 1}
++`;
++
++type Column = { table: string; column: string; kind: string; persistence: string; fact: string };
++type Fact = { fact: string };
++
++function bounded(value: unknown): value is string {
++  return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= MAX_FACT_BYTES;
++}
++
++function catalogFingerprint(columns: Column[], facts: Fact[]) {
++  if (!columns.length || columns.length > MAX_ROWS || !facts.length || facts.length > MAX_ROWS) {
++    throw new ClusterStateError("conflict");
++  }
++  const inventory = new Map<string, string[]>();
++  const entries: string[] = [];
++  for (const row of columns) {
++    if (!bounded(row.table) || !bounded(row.column) || !bounded(row.fact) ||
++        row.kind !== "r" || row.persistence !== "p") throw new ClusterStateError("conflict");
++    const names = inventory.get(row.table) ?? [];
++    names.push(row.column);
++    inventory.set(row.table, names);
++    entries.push(JSON.stringify(["column", row.table, row.column, row.fact]));
++  }
++  assertDataPolicyCoverage([...inventory].map(([name, columns]) => ({ name, columns })));
++  let databaseFacts = 0, migrations = 0;
++  for (const row of facts) {
++    if (!bounded(row.fact)) throw new ClusterStateError("conflict");
++    const parsed: unknown = JSON.parse(row.fact);
++    if (!Array.isArray(parsed)) throw new ClusterStateError("conflict");
++    if (parsed[0] === "database") databaseFacts++;
++    if (parsed[0] === "migration") migrations++;
++    entries.push(JSON.stringify(["catalog", row.fact]));
++  }
++  if (databaseFacts !== 1 || migrations === 0) throw new ClusterStateError("conflict");
++  // Row order and database-local OIDs must never enter the fingerprint.
++  // Limit total memory by row count and per-fact byte bounds.
++  entries.sort();
++  const hash = createHash("sha256").update("homeio-ha-database-catalog-v1\n");
++  for (const entry of entries) hash.update(entry + "\n");
++  return { digest: hash.digest("hex"), tables: inventory.size, columns: columns.length };
++}
++
++/** Read-only compatibility inventory, not a replication or restore grant.
++ * Call using the existing trusted local pool, never a peer-supplied DSN.
++ * Two compatible fingerprints still require explicit data adapters, a
++ * quiesced source and an independently validated isolated restore.
++ * Legacy databases without a migration ledger block rather than guess.
++ */
++export async function inspectHaDatabase(pool: Pick<Pool, "connect">) {
++  const client = await pool.connect().catch(() => { throw new ClusterStateError("conflict"); });
++  let failed = true;
++  try {
++    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++    await client.query("SET LOCAL statement_timeout = '10s'");
++    await client.query("SET LOCAL lock_timeout = '2s'");
++    await client.query("SET LOCAL search_path = pg_catalog");
++    const columns = await client.query<Column>(COLUMNS);
++    const facts = await client.query<Fact>(FACTS);
++    const result = catalogFingerprint(columns.rows, facts.rows);
++    await client.query("COMMIT");
++    failed = false;
++    return result;
++  } catch {
++    // Never expose SQL errors that could contain catalog expressions,
++    // credentials, host names, object names or server configuration.
++    await client.query("ROLLBACK").catch(() => undefined);
++    throw new ClusterStateError("conflict");
++  } finally {
++    client.release(failed);
++  }
++}
+diff --git a/lib/server/modules/ha/replica-manifest.ts b/lib/server/modules/ha/replica-manifest.ts
+index b74454b..699e708 100644
+--- a/lib/server/modules/ha/replica-manifest.ts
++++ b/lib/server/modules/ha/replica-manifest.ts
+@@ -39,7 +39,8 @@ const entrySchema = z.discriminatedUnion("kind", [
+   metadata.extend({ kind: z.literal("directory") }),
+   metadata.extend({ kind: z.literal("file"), bytes: count, sha256: digest }),
+ ]);
+-type Entry = z.infer<typeof entrySchema>;
++export type ManifestEntry = z.infer<typeof entrySchema>;
++type Entry = ManifestEntry;
+ export type ManifestScope = z.infer<typeof manifestScopeSchema>;
+ export type CheckpointScope = z.infer<typeof checkpointScopeSchema>;
+ export type ManifestSummary = {
+@@ -50,6 +51,10 @@ export type ManifestSummary = {
+   largestFile: number;
+ };
+ 
++export function parseManifestEntry(input: unknown): ManifestEntry {
++  return parse(entrySchema, input);
++}
++
+ function parse<T>(schema: z.ZodType<T>, input: unknown): T {
+   const result = schema.safeParse(input);
+   if (!result.success) throw new ClusterStateError("invalid");
+diff --git a/lib/server/modules/ha/source-file.ts b/lib/server/modules/ha/source-file.ts
+new file mode 100644
+index 0000000..5e26594
+--- /dev/null
++++ b/lib/server/modules/ha/source-file.ts
+@@ -0,0 +1,109 @@
++import "server-only";
++
++import { constants, type BigIntStats } from "node:fs";
++import { open, readFile, type FileHandle } from "node:fs/promises";
++import { manifestPathSegments, type ManifestEntry } from "./replica-manifest";
++import { HA_CHUNK_BYTES, type ChunkGate } from "./resource-budget";
++import { type inspectManagedRoot, openManagedDirectory } from "./storage-measure";
++import { recheckInventoryRoot } from "./source-inventory";
++import { stageVerifiedFile, type ReplicaFileDescriptor } from "./verified-file";
++import { ClusterStateError } from "./state";
++
++type Root = Awaited<ReturnType<typeof inspectManagedRoot>>;
++type FileEntry = Extract<ManifestEntry, { kind: "file" }>;
++const fdPath = (handle: FileHandle) => `/proc/self/fd/${handle.fd}`;
++const dirFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
++// Linux O_PATH is not exported by Node. Inspect an inert descriptor before
++// opening for data: never open a substituted device, pipe or symbolic link.
++const O_PATH = 0x200000;
++
++async function assertMount(handle: FileHandle, root: Root) {
++  const mount = /^mnt_id:\s*(\d+)/m.exec(await readFile(`/proc/self/fdinfo/${handle.fd}`, "utf8"))?.[1];
++  if (mount !== root.mountId) throw new ClusterStateError("unsafe-path");
++}
++
++async function openSource(root: Root, entry: FileEntry): Promise<FileHandle> {
++  const parts = manifestPathSegments(entry.path);
++  const name = parts.pop();
++  if (!name) throw new ClusterStateError("unsafe-path");
++  let parent = await openManagedDirectory(root.path);
++  let file: FileHandle | undefined;
++  try {
++    await assertMount(parent, root);
++    if ((await parent.stat({ bigint: true })).ino.toString() !== root.inode) throw new ClusterStateError("conflict");
++    for (const part of parts) {
++      const next = await open(`${fdPath(parent)}/${part}`, dirFlags);
++      try { await assertMount(next, root); } catch (error) { await next.close(); throw error; }
++      await parent.close();
++      parent = next;
++    }
++    const candidate = await open(`${fdPath(parent)}/${name}`, O_PATH | constants.O_NOFOLLOW);
++    try {
++      await assertMount(candidate, root);
++      const stat = await candidate.stat({ bigint: true });
++      assertMetadata(stat, entry);
++      file = await open(fdPath(candidate), constants.O_RDONLY | constants.O_NONBLOCK);
++      await assertMount(file, root);
++      sameFile(stat, await file.stat({ bigint: true }), entry);
++    } finally { await candidate.close(); }
++    return file;
++  } catch (error) {
++    await file?.close();
++    throw error;
++  } finally { await parent.close(); }
++}
++
++function assertMetadata(stat: BigIntStats, entry: FileEntry) {
++  if (!stat.isFile() || stat.nlink !== 1n || stat.size !== BigInt(entry.bytes) ||
++      (stat.mode & 0o7777n) !== BigInt(entry.mode) || stat.uid !== BigInt(entry.uid) ||
++      stat.gid !== BigInt(entry.gid) || stat.mtimeNs !== BigInt(entry.mtimeNs)) {
++    throw new ClusterStateError("conflict");
++  }
++}
++
++function sameFile(before: BigIntStats, after: BigIntStats, entry: FileEntry) {
++  assertMetadata(after, entry);
++  if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs) {
++    throw new ClusterStateError("conflict");
++  }
++}
++
++/** Stage a locally inventoried object from a quiesced, approved dataset.
++ * The manifest entry and descriptor must come from the same local validated
++ * manifest callback, not a peer-controlled pathname. Staging is private and
++ * incomplete until the whole dataset/checkpoint is independently verified.
++ */
++export async function stageSourceFile(options: {
++  root: Root; entry: FileEntry; expected: ReplicaFileDescriptor; directory: string;
++  gate: ChunkGate; signal: AbortSignal;
++}) {
++  const { root, entry, expected, directory, gate, signal } = options;
++  signal.throwIfAborted();
++  if (entry.bytes !== expected.bytes || entry.sha256 !== expected.sha256) throw new ClusterStateError("invalid");
++  const file = await openSource(root, entry);
++  try {
++    const before = await file.stat({ bigint: true });
++    assertMetadata(before, entry);
++    const result = await stageVerifiedFile({ directory, expected, gate, signal,
++      readChunk: async (offset, length, chunkSignal) => {
++        if (length > HA_CHUNK_BYTES || offset < 0 || offset + length > entry.bytes) throw new ClusterStateError("invalid");
++        const buffer = Buffer.alloc(length);
++        for (let read = 0; read < length;) {
++          chunkSignal.throwIfAborted();
++          const { bytesRead } = await file.read(buffer, read, length - read, offset + read);
++          if (!bytesRead) throw new ClusterStateError("conflict");
++          read += bytesRead;
++        }
++        sameFile(before, await file.stat({ bigint: true }), entry);
++        return buffer;
++      },
++    });
++    sameFile(before, await file.stat({ bigint: true }), entry);
++    const atPath = await openSource(root, entry);
++    try { sameFile(before, await atPath.stat({ bigint: true }), entry); }
++    finally { await atPath.close(); }
++    await recheckInventoryRoot(root);
++    signal.throwIfAborted();
++    return result;
++  } finally { await file.close(); }
++}
+diff --git a/lib/server/modules/ha/source-inventory.ts b/lib/server/modules/ha/source-inventory.ts
+new file mode 100644
+index 0000000..52f92e3
+--- /dev/null
++++ b/lib/server/modules/ha/source-inventory.ts
+@@ -0,0 +1,114 @@
++import "server-only";
++
++import { constants, type BigIntStats } from "node:fs";
++import { lstat, open, readFile, type FileHandle } from "node:fs/promises";
++import { runHaInventory, type InventoryLimits } from "@/lib/server/platform/ha-inventory";
++import { inspectManagedRoot, openManagedDirectory } from "./storage-measure";
++import { ReplicaManifest, parseManifestEntry, type ManifestEntry, type ManifestScope } from "./replica-manifest";
++import type { ReplicaFileDescriptor } from "./verified-file";
++import { ClusterStateError } from "./state";
++
++const MAX_LINE = 16 * 1024;
++const MAX_SPOOL = 256 * 1024 * 1024;
++type Root = Awaited<ReturnType<typeof inspectManagedRoot>>;
++
++function overlaps(a: string, b: string) {
++  return a === b || a === "/" || b === "/" || a.startsWith(b + "/") || b.startsWith(a + "/");
++}
++export async function recheckInventoryRoot(root: Root) {
++  if (JSON.stringify(await inspectManagedRoot(root.path)) !== JSON.stringify(root)) throw new ClusterStateError("conflict");
++}
++
++/** Source snapshot/quiescence and protected-root binding are prerequisites
++ * owned by the native coordinator. These trusted local roots may not originate
++ * from a peer. Initial collector rejects unsupported Linux metadata.
++ * Spool and all data are private; no production restore or activation here. */
++export async function collectSourceInventory(source: Root, spool: Root, limits: InventoryLimits, signal: AbortSignal) {
++  if (!source.localPersistent || !spool.localPersistent || source.filesystemPath === "/" ||
++      overlaps(source.path, spool.path) || (source.filesystemId === spool.filesystemId &&
++      (source.inode === spool.inode || overlaps(source.filesystemPath, spool.filesystemPath)))) {
++    throw new ClusterStateError("unsafe-path");
++  }
++  await recheckInventoryRoot(source);
++  await recheckInventoryRoot(spool);
++  await runHaInventory(source, spool, limits, signal);
++  await recheckInventoryRoot(source);
++  await recheckInventoryRoot(spool);
++}
++
++/** Bounded, fatal-UTF8 NDJSON ingestion. Recompute the typed manifest rather
++ * than trusting helper totals. The callback is local and must not make any
++ * workload writes; no checkpoint is valid until the entire manifest finishes.
++ */
++export async function consumeSourceInventory(options: {
++  spool: Root; scope: ManifestScope; signal: AbortSignal; maxSpoolBytes: number;
++  onEntry?: (entry: ManifestEntry, file: ReplicaFileDescriptor | null) => Promise<void>;
++}) {
++  const { spool, scope, signal, maxSpoolBytes, onEntry } = options;
++  if (!Number.isSafeInteger(maxSpoolBytes) || maxSpoolBytes < 1 || maxSpoolBytes > MAX_SPOOL) throw new ClusterStateError("invalid");
++  signal.throwIfAborted();
++  await recheckInventoryRoot(spool);
++  const root = await openManagedDirectory(spool.path);
++  try {
++    const rootStat = await root.stat({ bigint: true });
++    const mount = /^mnt_id:\s*(\d+)/m.exec(await readFile(`/proc/self/fdinfo/${root.fd}`, "utf8"))?.[1];
++    if (mount !== spool.mountId || rootStat.ino.toString() !== spool.inode || (rootStat.mode & 0o077n) !== 0n ||
++        (process.getuid && rootStat.uid !== BigInt(process.getuid()))) throw new ClusterStateError("unsafe-path");
++    const location = `/proc/self/fd/${root.fd}/manifest.ndjson`;
++    const file = await open(location, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
++    try {
++      const before = await file.stat({ bigint: true });
++      if (!before.isFile() || before.nlink !== 1n || (before.mode & 0o777n) !== 0o600n ||
++          (process.getuid && before.uid !== BigInt(process.getuid())) ||
++          before.size < 1n || before.size > BigInt(maxSpoolBytes)) throw new ClusterStateError("unsafe-path");
++      const summary = await readManifest(file, Number(before.size), scope, signal, onEntry);
++      const [after, atPath] = await Promise.all([file.stat({ bigint: true }), lstat(location, { bigint: true })]);
++      if (!unchanged(before, after) || !unchanged(before, atPath)) throw new ClusterStateError("conflict");
++      await recheckInventoryRoot(spool);
++      signal.throwIfAborted();
++      return summary;
++    } finally { await file.close(); }
++  } finally { await root.close(); }
++}
++
++function unchanged(before: BigIntStats, current: BigIntStats) {
++  return current.isFile() && current.nlink === 1n &&
++    current.dev === before.dev && current.ino === before.ino && current.size === before.size &&
++    current.mode === before.mode && current.uid === before.uid && current.gid === before.gid &&
++    current.mtimeNs === before.mtimeNs && current.ctimeNs === before.ctimeNs;
++}
++
++async function readManifest(file: FileHandle, size: number, scope: ManifestScope, signal: AbortSignal,
++  onEntry?: (entry: ManifestEntry, descriptor: ReplicaFileDescriptor | null) => Promise<void>) {
++  const builder = new ReplicaManifest(scope);
++  const buffer = Buffer.alloc(64 * 1024);
++  let tail = Buffer.alloc(0);
++  let offset = 0;
++  const consumeLine = async (line: Buffer) => {
++    if (!line.length || line.length > MAX_LINE) throw new ClusterStateError("invalid");
++    let entry: unknown;
++    try { entry = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line)); }
++    catch { throw new ClusterStateError("invalid"); }
++    const parsed = parseManifestEntry(entry);
++    const descriptor = builder.append(parsed);
++    await onEntry?.(parsed, descriptor);
++  };
++  while (offset < size) {
++    signal.throwIfAborted();
++    const length = Math.min(buffer.length, size - offset);
++    const { bytesRead } = await file.read(buffer, 0, length, offset);
++    if (!bytesRead) throw new ClusterStateError("conflict");
++    offset += bytesRead;
++    const batch = Buffer.concat([tail, buffer.subarray(0, bytesRead)]);
++    let start = 0;
++    for (let end = batch.indexOf(10, start); end >= 0; end = batch.indexOf(10, start)) {
++      signal.throwIfAborted();
++      await consumeLine(batch.subarray(start, end));
++      start = end + 1;
++    }
++    tail = Buffer.from(batch.subarray(start));
++    if (tail.length > MAX_LINE) throw new ClusterStateError("invalid");
++  }
++  if (tail.length) throw new ClusterStateError("invalid");
++  return builder.finish();
++}
+diff --git a/lib/server/platform/ha-inventory.ts b/lib/server/platform/ha-inventory.ts
+new file mode 100644
+index 0000000..306c7de
+--- /dev/null
++++ b/lib/server/platform/ha-inventory.ts
+@@ -0,0 +1,52 @@
++import "server-only";
++
++import { spawn } from "node:child_process";
++import { constants, setPriority } from "node:os";
++import path from "node:path";
++
++export type InventoryRoot = { path: string; filesystemId: string; inode: string; mountId: string };
++export type InventoryLimits = { entries: number; spoolBytes: number; bytesPerSecond: number; children: number; reserveBytes: number };
++
++/** Narrow native-installer Python3 capability. Fixed trusted packaged script,
++ * no shell, arbitrary program, user script, environment or output capture.
++ * Cancellation waits for the actual child to close, never releases a work
++ * guard while uninterruptible filesystem I/O may still be active. */
++export async function runHaInventory(source: InventoryRoot, output: InventoryRoot, limits: InventoryLimits, signal: AbortSignal) {
++  signal.throwIfAborted();
++  const args = ["-I", path.resolve(process.cwd(), "scripts/ha-file-inventory.py"),
++    source.path, output.path, source.filesystemId, source.inode, source.mountId,
++    output.filesystemId, output.inode, output.mountId,
++    ...[limits.entries, limits.spoolBytes, limits.bytesPerSecond, limits.children, limits.reserveBytes].map(String)];
++  await new Promise<void>((resolve, reject) => {
++    const child = spawn("/usr/bin/python3", args, { stdio: "ignore", env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8", NODE_ENV: "production" } });
++    let stopped = false;
++    let failed = false;
++    let escalation: ReturnType<typeof setTimeout> | undefined;
++    const stop = () => {
++      if (stopped) return;
++      stopped = true;
++      try { child.kill("SIGTERM"); } catch { /* Await close regardless. */ }
++      escalation = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* Already closed. */ } }, 5000);
++      escalation.unref();
++    };
++    const deadline = setTimeout(stop, 12 * 60 * 60_000);
++    deadline.unref();
++    child.once("spawn", () => {
++      if (child.pid) {
++        try { setPriority(child.pid, constants.priority.PRIORITY_LOW); } catch { /* Best effort. */ }
++      }
++      if (stopped) { try { child.kill("SIGTERM"); } catch { /* Await close. */ } }
++    });
++    child.once("error", () => { failed = true; });
++    child.once("close", code => {
++      clearTimeout(deadline);
++      clearTimeout(escalation);
++      signal.removeEventListener("abort", stop);
++      if (code === 0 && !stopped && !failed && !signal.aborted) resolve();
++      else reject(new Error("HA source inventory blocked or interrupted"));
++    });
++    signal.addEventListener("abort", stop, { once: true });
++    if (signal.aborted) stop();
++  });
++  signal.throwIfAborted();
++}
+diff --git a/scripts/ha-file-inventory.py b/scripts/ha-file-inventory.py
+new file mode 100644
+index 0000000..cc52d39
+--- /dev/null
++++ b/scripts/ha-file-inventory.py
+@@ -0,0 +1,243 @@
++#!/usr/bin/env python3
++"""Trusted local HA source manifest collector. No peer-supplied paths, shell,
++network, application lifecycle or authority decisions. Initial support is
++regular, single-linked files/directories without xattrs/ACL/special modes.
++The native coordinator must hold a consistent source snapshot/barrier,
++validate root layout and reserve space for the private manifest spool.
++"""
++import hashlib
++import json
++import os
++import stat
++import signal
++import sys
++import time
++import uuid
++
++CHUNK = 256 * 1024
++MAX_SAFE = 2**53 - 1
++FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
++
++class Blocked(Exception):
++    pass
++
++def require(condition):
++    if not condition:
++        raise Blocked()
++
++def canonical(path):
++    require(path.startswith("/") and path != "/" and os.path.normpath(path) == path)
++    require(len(path.encode("utf-8")) <= 4096 and not any(ord(c) < 32 or ord(c) == 127 or c == "\\" for c in path))
++    return path
++
++def open_dir(path):
++    fd = os.open("/", FLAGS)
++    try:
++        for component in canonical(path).split("/")[1:]:
++            next_fd = os.open(component, FLAGS, dir_fd=fd)
++            os.close(fd)
++            fd = next_fd
++        return fd
++    except BaseException:
++        os.close(fd)
++        raise
++
++def mount_id(fd):
++    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
++        for line in info:
++            if line.startswith("mnt_id:"):
++                return line.split()[1]
++    raise Blocked()
++
++def identity(fd):
++    s = os.fstat(fd)
++    return (f"dev-{os.major(s.st_dev)}:{os.minor(s.st_dev)}", str(s.st_ino), mount_id(fd))
++
++def fingerprint(s):
++    return (s.st_dev, s.st_ino, s.st_mode, s.st_nlink, s.st_uid, s.st_gid,
++            s.st_size, s.st_mtime_ns, s.st_ctime_ns)
++
++def recheck_path(path, fd):
++    fresh = open_dir(path)
++    try:
++        require(identity(fresh) == identity(fd))
++    finally:
++        os.close(fresh)
++
++def safe_name(name):
++    raw = name.encode("utf-8")
++    require(0 < len(raw) <= 255 and name not in (".", "..") and
++            not any(ord(c) < 32 or ord(c) == 127 or c in ("/", "\\") for c in name))
++    return raw
++
++def metadata(fd, relative, initial):
++    require(not os.listxattr(fd))
++    mode = stat.S_IMODE(initial.st_mode)
++    require(mode <= 0o777 and 0 <= initial.st_uid <= 0xfffffffe and 0 <= initial.st_gid <= 0xfffffffe)
++    require(-(2**63) <= initial.st_mtime_ns < 2**63)
++    return dict(path=relative, mode=mode, uid=initial.st_uid, gid=initial.st_gid,
++                mtimeNs=str(initial.st_mtime_ns))
++
++class Collector:
++    def __init__(self, output, mount, max_entries, max_spool, rate, max_children, reserve_bytes):
++        self.output = output
++        self.mount = mount
++        self.max_entries = max_entries
++        self.max_spool = max_spool
++        self.rate = rate
++        self.max_children = max_children
++        self.entries = 0
++        self.spool = 0
++        self.bytes = 0
++        self.next_read = 0.0
++        self.reserve_bytes = reserve_bytes
++        self.last_check_at = 0.0
++        self.last_check_size = 0
++        self.check_capacity()
++
++    def check_capacity(self):
++        now = time.monotonic()
++        fs = os.fstatvfs(self.output.fileno())
++        require(fs.f_bavail * fs.f_frsize >= self.reserve_bytes + self.max_spool - self.spool)
++        self.last_check_at = now
++        self.last_check_size = self.spool
++
++    def emit(self, entry):
++        raw = json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
++        require(self.entries < self.max_entries and self.spool + len(raw) <= self.max_spool)
++        if self.spool - self.last_check_size >= 4 * 1024 * 1024 or time.monotonic() - self.last_check_at >= 5:
++            self.check_capacity()
++        self.output.write(raw)
++        self.entries += 1
++        self.spool += len(raw)
++
++    def hash_file(self, fd, length):
++        require(0 <= length <= MAX_SAFE and self.bytes + length <= MAX_SAFE)
++        h = hashlib.sha256()
++        remaining = length
++        while remaining:
++            delay = self.next_read - time.monotonic()
++            if delay > 0:
++                time.sleep(delay)
++            chunk = os.read(fd, min(CHUNK, remaining))
++            require(bool(chunk))
++            self.next_read = time.monotonic() + len(chunk) / self.rate
++            h.update(chunk)
++            remaining -= len(chunk)
++        require(os.read(fd, 1) == b"")
++        self.bytes += length
++        return h.hexdigest()
++
++    def walk(self, fd, relative, depth):
++        require(depth <= 64 and len(relative.encode("utf-8")) <= 4096 and mount_id(fd) == self.mount)
++        before = os.fstat(fd)
++        meta = metadata(fd, relative, before)
++        require(stat.S_ISDIR(before.st_mode))
++        self.emit(dict(meta, kind="directory"))
++        names = []
++        with os.scandir(fd) as entries:
++            for entry in entries:
++                require(len(names) < self.max_children)
++                names.append((safe_name(entry.name), entry.name))
++        names.sort()
++        for _, name in names:
++            child_path = relative + "/" + name if relative else name
++            self.visit(fd, name, child_path, depth + 1)
++        require(fingerprint(os.fstat(fd)) == fingerprint(before))
++        require(not os.listxattr(fd))
++
++    def visit(self, parent, name, relative, depth):
++        require(depth <= 64 and len(relative.encode("utf-8")) <= 4096)
++        # O_PATH first: a race cannot trick the collector into opening a device
++        # or following a symlink. Reopen the exact validated regular inode.
++        anchor = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
++        try:
++            initial = os.fstat(anchor)
++            require(stat.S_ISREG(initial.st_mode) or stat.S_ISDIR(initial.st_mode))
++            require(mount_id(anchor) == self.mount)
++            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
++            if stat.S_ISDIR(initial.st_mode):
++                flags |= os.O_DIRECTORY
++            fd = os.open(f"/proc/self/fd/{anchor}", flags)
++            try:
++                require(fingerprint(os.fstat(fd)) == fingerprint(initial) and mount_id(fd) == self.mount)
++                if stat.S_ISDIR(initial.st_mode):
++                    self.walk(fd, relative, depth)
++                else:
++                    require(initial.st_nlink == 1)
++                    meta = metadata(fd, relative, initial)
++                    sha = self.hash_file(fd, initial.st_size)
++                    require(fingerprint(os.fstat(fd)) == fingerprint(initial) and not os.listxattr(fd))
++                    self.emit(dict(meta, kind="file", bytes=initial.st_size, sha256=sha))
++                at_path = os.stat(name, dir_fd=parent, follow_symlinks=False)
++                require(fingerprint(at_path) == fingerprint(initial))
++            finally:
++                os.close(fd)
++        finally:
++            os.close(anchor)
++
++def collect(source, output, expected, expected_output, max_entries, max_spool, rate, max_children, reserve_bytes):
++    source, output = canonical(source), canonical(output)
++    require(source != output and not source.startswith(output + "/") and not output.startswith(source + "/"))
++    require(1 <= max_entries <= 10_000_000 and 1024 <= max_spool <= 256 * 1024 * 1024)
++    require(64 * 1024 <= rate <= 128 * 1024 * 1024 and 1 <= max_children <= 100_000)
++    require(0 <= reserve_bytes <= MAX_SAFE)
++    source_fd = open_dir(source)
++    try:
++        output_fd = open_dir(output)
++        try:
++            require(identity(source_fd) == expected and identity(output_fd) == expected_output)
++            require(identity(source_fd)[:2] != identity(output_fd)[:2])
++            dst = os.fstat(output_fd)
++            require(dst.st_uid == os.getuid() and (stat.S_IMODE(dst.st_mode) & 0o077) == 0)
++            final = "manifest.ndjson"
++            try:
++                os.stat(final, dir_fd=output_fd, follow_symlinks=False)
++            except FileNotFoundError:
++                pass
++            else:
++                raise Blocked()
++            temp = ".manifest-" + uuid.uuid4().hex + ".part"
++            spool_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
++                               0o600, dir_fd=output_fd)
++            try:
++                with os.fdopen(spool_fd, "wb") as manifest:
++                    collector = Collector(manifest, expected[2], max_entries, max_spool, rate, max_children, reserve_bytes)
++                    collector.walk(source_fd, "", 0)
++                    collector.check_capacity()
++                    manifest.flush()
++                    os.fsync(manifest.fileno())
++                recheck_path(source, source_fd)
++                recheck_path(output, output_fd)
++                os.link(temp, final, src_dir_fd=output_fd, dst_dir_fd=output_fd, follow_symlinks=False)
++                os.unlink(temp, dir_fd=output_fd)
++                os.fsync(output_fd)
++                recheck_path(output, output_fd)
++            finally:
++                try:
++                    os.unlink(temp, dir_fd=output_fd)
++                except FileNotFoundError:
++                    pass
++        finally:
++            os.close(output_fd)
++    finally:
++        os.close(source_fd)
++
++def main():
++    require(len(sys.argv) == 14)
++    source, output, device, inode, mount = sys.argv[1:6]
++    expected_output = tuple(sys.argv[6:9])
++    limits = tuple(int(value) for value in sys.argv[9:])
++    collect(source, output, (device, inode, mount), expected_output, *limits)
++
++def interrupted(_signum, _frame):
++    raise InterruptedError()
++
++if __name__ == "__main__":
++    signal.signal(signal.SIGTERM, interrupted)
++    try:
++        main()
++    except Exception:
++        # Never leak filenames, contents, credentials or raw tracebacks.
++        sys.stderr.write("HA source inventory blocked\n")
++        sys.exit(1)
