@@ -1,0 +1,600 @@
+diff --git a/lib/server/modules/ha/__tests__/preflight.test.ts b/lib/server/modules/ha/__tests__/preflight.test.ts
+new file mode 100644
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/preflight.test.ts
+@@ -0,0 +1,96 @@
++import { randomUUID } from "node:crypto";
++import { describe, expect, it } from "vitest";
++import { assessPreflight, type SourcePreflight, type TargetPreflight } from "../preflight";
++
++const GIB = 1024 ** 3;
++function fixture(): { source: SourcePreflight; target: TargetPreflight } {
++  const capabilities = { homeioVersion: "2.2.0", databaseSchema: "42", platform: "linux" as const, architecture: "x64" as const, dockerApi: "1.45" };
++  const source: SourcePreflight = {
++    version: 1, clusterId: randomUUID(), primaryNodeId: randomUUID(), manifestDigest: "a".repeat(64),
++    capabilities, workload: { ramBytes: 4 * GIB, cpuCores: 2 },
++    datasets: [
++      { id: "appdata", kind: "files", consistency: "quiesced", bytes: 30 * GIB, stagingBytes: GIB, entries: 800 },
++      { id: "db", kind: "database-checkpoint", consistency: "logical-dump", bytes: 10 * GIB, stagingBytes: GIB, entries: 100 },
++    ],
++  };
++  const target: TargetPreflight = {
++    version: 1, nodeId: randomUUID(), capabilities: { ...capabilities },
++    workload: { ramBytes: 8 * GIB, cpuCores: 4 }, hasConflictingWorkloads: false,
++    filesystems: [{ id: "dev-1", totalBytes: 100 * GIB, availableBytes: 60 * GIB, availableInodes: 5000,
++      reserveBytes: 0, localPersistent: true, unixOwnership: true, caseSensitive: true }],
++    mappings: [
++      { datasetId: "appdata", filesystemId: "dev-1", path: "appdata", existing: "empty", replicaClusterId: null, replicaManifestDigest: null },
++      { datasetId: "db", filesystemId: "dev-1", path: "db", existing: "empty", replicaClusterId: null, replicaManifestDigest: null },
++    ],
++  };
++  return { source, target };
++}
++
++describe("initial HA admission preflight", () => {
++  it("uses selected data, groups shared filesystems, and reserves headroom", () => {
++    const { source, target } = fixture();
++    const report = assessPreflight(source, target);
++    expect(report.allowed).toBe(true);
++    expect(report.filesystems).toEqual([{
++      filesystemId: "dev-1", dataBytes: 40 * GIB, stagingBytes: 2 * GIB, reserveBytes: 5 * GIB,
++      availableBytes: 60 * GIB, projectedFreeBytes: 18 * GIB, entries: 900,
++    }]);
++    target.filesystems[0].availableBytes = 46 * GIB;
++    const blocked = assessPreflight(source, target);
++    expect(blocked.allowed).toBe(false);
++    expect(blocked.issues).toContainEqual({ severity: "block", code: "insufficient-space", filesystemId: "dev-1", required: 47 * GIB, available: 46 * GIB });
++    expect(blocked.digest).not.toBe(report.digest);
++    expect(blocked.planDigest).toBe(report.planDigest);
++    target.filesystems[0].availableBytes = 48 * GIB;
++    expect(assessPreflight(source, target).issues).toContainEqual({ severity: "warning", code: "near-capacity", filesystemId: "dev-1", available: 6 * GIB });
++  });
++
++  it("measures separate mounts independently, refuses duplicate/overlapping mappings and traversal", () => {
++    const { source, target } = fixture();
++    target.filesystems.push({ ...target.filesystems[0], id: "dev-2", totalBytes: 20 * GIB, availableBytes: 16 * GIB });
++    target.mappings[1].filesystemId = "dev-2";
++    expect(assessPreflight(source, target).allowed).toBe(true);
++    target.filesystems[1].availableBytes = 11 * GIB;
++    expect(assessPreflight(source, target).issues.some(issue => issue.code === "insufficient-space" && issue.filesystemId === "dev-2")).toBe(true);
++    target.mappings[1] = { ...target.mappings[1], filesystemId: "dev-1", path: "appdata/db" };
++    expect(assessPreflight(source, target).issues.some(issue => issue.code === "overlapping-paths")).toBe(true);
++    target.filesystems.push({ ...target.filesystems[0] });
++    expect(assessPreflight(source, target).issues.some(issue => issue.code === "duplicate-filesystem")).toBe(true);
++    target.mappings[1].path = "../outside";
++    expect(() => assessPreflight(source, target)).toThrow("HA state: invalid");
++  });
++
++  it("blocks incompatible versions/platforms, unsupported data and insufficient resource/inodes", () => {
++    const { source, target } = fixture();
++    target.capabilities = { ...target.capabilities, homeioVersion: "2.1.0", architecture: "arm64", dockerApi: "1.40" };
++    target.workload = { ramBytes: GIB, cpuCores: 1 };
++    target.filesystems[0].availableInodes = 1;
++    target.filesystems[0].unixOwnership = false;
++    source.datasets[0].consistency = "unsupported";
++    target.hasConflictingWorkloads = true;
++    const result = assessPreflight(source, target);
++    expect(result.allowed).toBe(false);
++    expect(result.issues.map(issue => issue.code)).toEqual(expect.arrayContaining([
++      "incompatible-version", "incompatible-platform", "incompatible-docker", "insufficient-ram", "insufficient-cpu",
++      "insufficient-inodes", "unsupported-filesystem", "unsupported-consistency", "existing-workloads",
++    ]));
++  });
++
++  it("blocks unrelated target data and accepts only a locally verified matching replica", () => {
++    const { source, target } = fixture();
++    target.mappings[0].existing = "unknown";
++    expect(assessPreflight(source, target).allowed).toBe(false);
++    target.mappings[0] = { ...target.mappings[0], existing: "verified-replica", replicaClusterId: randomUUID(), replicaManifestDigest: source.manifestDigest };
++    expect(assessPreflight(source, target).allowed).toBe(false);
++    target.mappings[0].replicaClusterId = source.clusterId;
++    expect(assessPreflight(source, target).allowed).toBe(true);
++    target.mappings.pop();
++    expect(assessPreflight(source, target).issues.some(issue => issue.code === "missing-mapping")).toBe(true);
++  });
++
++  it("fails safely on summed byte overflow instead of wrapping into acceptance", () => {
++    const { source, target } = fixture();
++    for (const item of source.datasets) item.bytes = Number.MAX_SAFE_INTEGER;
++    expect(assessPreflight(source, target).issues).toContainEqual({ severity: "block", code: "measurement-overflow", filesystemId: "dev-1" });
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/storage-measure.test.ts b/lib/server/modules/ha/__tests__/storage-measure.test.ts
+new file mode 100644
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/storage-measure.test.ts
+@@ -0,0 +1,45 @@
++import { link, mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { describe, expect, it } from "vitest";
++import { measureManagedDataset, measureTargetDirectory } from "../storage-measure";
++
++describe("HA local storage measurement", () => {
++  it("counts sparse logical bytes and hardlinked copies conservatively; incomplete scans block", async () => {
++    const root = await mkdtemp(join(tmpdir(), "homeio-ha-measure-"));
++    const signal = new AbortController().signal;
++    try {
++      const file = await open(join(root, "sparse"), "wx", 0o600);
++      try { await file.truncate(8 * 1024 ** 2); }
++      finally { await file.close(); }
++      await link(join(root, "sparse"), join(root, "copy"));
++      const measured = await measureManagedDataset(root, { signal });
++      expect(measured.bytes).toBeGreaterThanOrEqual(16 * 1024 ** 2);
++      expect(measured.stagingBytes).toBeGreaterThanOrEqual(8 * 1024 ** 2);
++      expect(measured.entries).toBe(3);
++      await expect(measureManagedDataset(root, { signal, maxEntries: 1 })).rejects.toMatchObject({ code: "conflict" });
++      await symlink("/etc", join(root, "outside"));
++      await expect(measureManagedDataset(root, { signal })).rejects.toMatchObject({ code: "conflict" });
++    } finally { await rm(root, { recursive: true, force: true }); }
++  });
++
++  it("groups two actual paths on one filesystem and detects unrelated data without modifying it", async () => {
++    const root = await mkdtemp(join(tmpdir(), "homeio-ha-target-"));
++    try {
++      const a = join(root, "a"), b = join(root, "b");
++      await mkdir(a);
++      await mkdir(b);
++      const first = await measureTargetDirectory(a, { writeProbe: false });
++      const second = await measureTargetDirectory(b, { writeProbe: false });
++      expect(first.filesystemId).toBe(second.filesystemId);
++      expect(first.filesystemPath).not.toBe(second.filesystemPath);
++      expect(first.availableBytes).toBeGreaterThanOrEqual(0);
++      expect(first.existing).toBe("empty");
++      expect(first.unixOwnership).toBe(false);
++      await writeFile(join(a, "unrelated"), "preserve me");
++      expect((await measureTargetDirectory(a, { writeProbe: false })).existing).toBe("unknown");
++      await symlink(a, join(root, "link"));
++      await expect(measureTargetDirectory(join(root, "link"), { writeProbe: false })).rejects.toMatchObject({ code: "unsafe-path" });
++    } finally { await rm(root, { recursive: true, force: true }); }
++  });
++});
+diff --git a/lib/server/modules/ha/preflight.ts b/lib/server/modules/ha/preflight.ts
+new file mode 100644
+--- /dev/null
++++ b/lib/server/modules/ha/preflight.ts
+@@ -0,0 +1,202 @@
++import "server-only";
++
++import { createHash } from "node:crypto";
++import { z } from "zod";
++import { ClusterStateError } from "./state";
++
++const GIB = 1024 ** 3;
++const MAX_DATASETS = 512;
++const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/);
++const bytes = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
++const id = z.uuid();
++const digest = z.string().regex(/^[a-f0-9]{64}$/);
++const version = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,127}$/);
++const api = z.string().regex(/^\d{1,3}\.\d{1,3}$/);
++const capability = z.strictObject({
++  homeioVersion: version, databaseSchema: version, platform: z.enum(["linux", "other"]),
++  architecture: z.enum(["x64", "arm64", "other"]), dockerApi: api,
++});
++const workload = z.strictObject({ ramBytes: bytes, cpuCores: z.number().finite().positive().max(1024) });
++const dataset = z.strictObject({
++  id: identifier, kind: z.enum(["files", "stack", "database-checkpoint"]),
++  consistency: z.enum(["quiesced", "logical-dump", "unsupported"]),
++  bytes, stagingBytes: bytes, entries: bytes,
++});
++const sourceSchema = z.strictObject({
++  version: z.literal(1), clusterId: id, primaryNodeId: id,
++  manifestDigest: digest, capabilities: capability, workload,
++  datasets: z.array(dataset).min(1).max(MAX_DATASETS),
++});
++const mount = z.strictObject({
++  id: identifier, totalBytes: bytes, availableBytes: bytes, availableInodes: bytes.nullable(),
++  reserveBytes: bytes, localPersistent: z.boolean(), unixOwnership: z.boolean(), caseSensitive: z.boolean(),
++}).refine(value => value.availableBytes <= value.totalBytes && value.totalBytes > 0);
++function safeRelativePath(path: string) {
++  return path.length <= 1024 && !path.includes("\\") && !/[\x00-\x1f\x7f]/.test(path) &&
++    path.split("/").every(component => component.length > 0 && component !== "." && component !== "..");
++}
++const mapping = z.strictObject({
++  datasetId: identifier, filesystemId: identifier, path: z.string().refine(safeRelativePath),
++  existing: z.enum(["empty", "verified-replica", "unrelated", "unknown"]),
++  replicaClusterId: id.nullable(), replicaManifestDigest: digest.nullable(),
++});
++const targetSchema = z.strictObject({
++  version: z.literal(1), nodeId: id, capabilities: capability, workload,
++  // A pre-existing standalone installation must be explicitly preserved or
++  // evacuated before admission; it is not silently overwritten.
++  hasConflictingWorkloads: z.boolean(),
++  filesystems: z.array(mount).min(1).max(MAX_DATASETS),
++  mappings: z.array(mapping).max(MAX_DATASETS),
++});
++
++export type SourcePreflight = z.infer<typeof sourceSchema>;
++export type TargetPreflight = z.infer<typeof targetSchema>;
++export type PreflightIssueCode =
++  | "same-node" | "incompatible-version" | "incompatible-platform"
++  | "incompatible-docker" | "insufficient-ram" | "insufficient-cpu" | "existing-workloads"
++  | "duplicate-dataset" | "duplicate-filesystem" | "duplicate-mapping" | "unsupported-consistency"
++  | "missing-mapping" | "unknown-dataset" | "unknown-filesystem" | "unsupported-filesystem"
++  | "overlapping-paths" | "existing-data" | "insufficient-space" | "insufficient-inodes"
++  | "inode-availability-unknown" | "near-capacity" | "measurement-overflow";
++export type PreflightIssue = {
++  severity: "block" | "warning";
++  code: PreflightIssueCode;
++  datasetId?: string;
++  filesystemId?: string;
++  required?: number;
++  available?: number;
++};
++export type FilesystemBudget = {
++  filesystemId: string;
++  dataBytes: number;
++  stagingBytes: number;
++  reserveBytes: number;
++  availableBytes: number;
++  projectedFreeBytes: number;
++  entries: number;
++};
++export type PreflightReport = {
++  allowed: boolean;
++  digest: string;
++  planDigest: string;
++  issues: PreflightIssue[];
++  filesystems: FilesystemBudget[];
++};
++
++function parse<T>(schema: z.ZodType<T>, value: unknown): T {
++  const result = schema.safeParse(value);
++  if (!result.success) throw new ClusterStateError("invalid");
++  return result.data;
++}
++function overlap(a: string, b: string): boolean {
++  return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
++}
++function compareApi(a: string, b: string): number {
++  const [aMajor, aMinor] = a.split(".").map(Number);
++  const [bMajor, bMinor] = b.split(".").map(Number);
++  return aMajor - bMajor || aMinor - bMinor;
++}
++function max(a: bigint, b: bigint): bigint { return a > b ? a : b; }
++const safeMax = BigInt(Number.MAX_SAFE_INTEGER);
++
++/** Pure admission preflight. Measurements must be collected locally under
++ * trusted native adapters, not asserted by an unverified remote request.
++ * Recompute after inventory/storage changes and before any transfer; a digest
++ * is consent binding, not a durable reservation or proof of ownership. */
++export function assessPreflight(sourceInput: unknown, targetInput: unknown): PreflightReport {
++  const source = parse(sourceSchema, sourceInput);
++  const target = parse(targetSchema, targetInput);
++  const issues: PreflightIssue[] = [];
++  const block = (code: PreflightIssueCode, details: Omit<PreflightIssue, "severity" | "code"> = {}) =>
++    issues.push({ severity: "block", code, ...details });
++  const warn = (code: PreflightIssueCode, details: Omit<PreflightIssue, "severity" | "code"> = {}) =>
++    issues.push({ severity: "warning", code, ...details });
++
++  if (source.primaryNodeId === target.nodeId) block("same-node");
++  if (source.capabilities.homeioVersion !== target.capabilities.homeioVersion ||
++      source.capabilities.databaseSchema !== target.capabilities.databaseSchema) block("incompatible-version");
++  if (source.capabilities.platform !== "linux" || target.capabilities.platform !== "linux" ||
++      source.capabilities.architecture === "other" ||
++      source.capabilities.architecture !== target.capabilities.architecture) block("incompatible-platform");
++  if (compareApi(target.capabilities.dockerApi, source.capabilities.dockerApi) < 0) block("incompatible-docker");
++  if (target.workload.ramBytes < source.workload.ramBytes) block("insufficient-ram", {
++    required: source.workload.ramBytes, available: target.workload.ramBytes,
++  });
++  if (target.workload.cpuCores < source.workload.cpuCores) block("insufficient-cpu", {
++    required: source.workload.cpuCores, available: target.workload.cpuCores,
++  });
++  if (target.hasConflictingWorkloads) block("existing-workloads");
++
++  const datasets = new Map<string, z.infer<typeof dataset>>();
++  for (const item of source.datasets) {
++    if (datasets.has(item.id)) block("duplicate-dataset", { datasetId: item.id });
++    datasets.set(item.id, item);
++    if (item.consistency !== (item.kind === "database-checkpoint" ? "logical-dump" : "quiesced")) block("unsupported-consistency", { datasetId: item.id });
++  }
++  const filesystems = new Map<string, z.infer<typeof mount>>();
++  for (const fs of target.filesystems) {
++    if (filesystems.has(fs.id)) block("duplicate-filesystem", { filesystemId: fs.id });
++    filesystems.set(fs.id, fs);
++  }
++
++  const mapped = new Set<string>();
++  const grouped = new Map<string, z.infer<typeof mapping>[]>();
++  for (const item of target.mappings) {
++    const details = { datasetId: item.datasetId, filesystemId: item.filesystemId };
++    if (mapped.has(item.datasetId)) block("duplicate-mapping", details);
++    mapped.add(item.datasetId);
++    if (!datasets.has(item.datasetId)) block("unknown-dataset", details);
++    const fs = filesystems.get(item.filesystemId);
++    if (!fs) { block("unknown-filesystem", details); continue; }
++    if (!fs.localPersistent || !fs.unixOwnership || !fs.caseSensitive) block("unsupported-filesystem", details);
++    if (item.existing !== "empty" &&
++        !(item.existing === "verified-replica" && item.replicaClusterId === source.clusterId &&
++          item.replicaManifestDigest === source.manifestDigest)) block("existing-data", details);
++    const group = grouped.get(fs.id) ?? [];
++    if (group.some(other => overlap(other.path, item.path))) block("overlapping-paths", details);
++    group.push(item);
++    grouped.set(fs.id, group);
++  }
++  for (const item of datasets.values()) if (!mapped.has(item.id)) block("missing-mapping", { datasetId: item.id });
++
++  const budgets: FilesystemBudget[] = [];
++  for (const [filesystemId, group] of grouped) {
++    const fs = filesystems.get(filesystemId)!;
++    let data = 0n, staging = 0n, entries = 0n;
++    for (const item of group) {
++      const dataset = datasets.get(item.datasetId);
++      if (!dataset) continue;
++      // Conservative initial sync: never credit existing bytes unless a later
++      // verified incremental planner computes an exact reusable delta.
++      data += BigInt(dataset.bytes);
++      staging += BigInt(dataset.stagingBytes);
++      entries += BigInt(dataset.entries);
++    }
++    const total = BigInt(fs.totalBytes);
++    const available = BigInt(fs.availableBytes);
++    const reserve = max(BigInt(Math.max(GIB, fs.reserveBytes)), (total + 19n) / 20n);
++    const required = data + staging + reserve;
++    const projected = available > data + staging ? available - data - staging : 0n;
++    if ([data, staging, entries, reserve, required].some(number => number > safeMax)) {
++      block("measurement-overflow", { filesystemId });
++      continue;
++    }
++    if (required > available) block("insufficient-space", { filesystemId, required: Number(required), available: fs.availableBytes });
++    else if (projected * 100n < total * 15n) warn("near-capacity", { filesystemId, available: Number(projected) });
++    if (fs.availableInodes === null) block("inode-availability-unknown", { filesystemId });
++    else if (entries > BigInt(fs.availableInodes)) block("insufficient-inodes", {
++      filesystemId, required: Number(entries), available: fs.availableInodes,
++    });
++    budgets.push({ filesystemId, dataBytes: Number(data), stagingBytes: Number(staging),
++      reserveBytes: Number(reserve), availableBytes: fs.availableBytes,
++      projectedFreeBytes: Number(projected), entries: Number(entries) });
++  }
++  const hash = (domain: string, value: unknown) => createHash("sha256").update(JSON.stringify([domain, value]), "utf8").digest("hex");
++  const fingerprint = hash("homeio/ha/preflight/measurement/v1", [source, target]);
++  // Changes to free bytes/inodes require fresh validation but not a different
++  // mapping consent. Capacity, membership, manifest, destination, capability
++  // or existing-data changes require renewed explicit approval.
++  const plan = { ...target, filesystems: target.filesystems.map(fs => ({ ...fs, availableBytes: 0, availableInodes: null })) };
++  const planDigest = hash("homeio/ha/preflight/plan/v1", [source, plan]);
++  return { allowed: !issues.some(issue => issue.severity === "block"), digest: fingerprint, planDigest, issues, filesystems: budgets };
++}
+diff --git a/lib/server/modules/ha/storage-measure.ts b/lib/server/modules/ha/storage-measure.ts
+new file mode 100644
+--- /dev/null
++++ b/lib/server/modules/ha/storage-measure.ts
+@@ -0,0 +1,177 @@
++import "server-only";
++
++import { constants } from "node:fs";
++import { open, opendir, readFile, statfs, mkdir, rmdir, unlink, type FileHandle } from "node:fs/promises";
++import { randomUUID } from "node:crypto";
++import path from "node:path";
++import { readMountInfo } from "@/lib/server/platform/storage";
++import { scanStorage } from "@/lib/server/modules/system/storage-analysis-scan";
++import { ClusterStateError } from "./state";
++
++const DIR_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
++const fdPath = (handle: FileHandle) => `/proc/self/fd/${handle.fd}`;
++const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
++const supported = new Set(["ext4", "xfs"]);
++
++function count(value: bigint): number {
++  if (value < 0n || value > MAX_SAFE) throw new ClusterStateError("invalid");
++  return Number(value);
++}
++function safePath(input: string): string {
++  if (process.platform !== "linux" || !path.isAbsolute(input) || input.includes("\0") ||
++      input !== path.resolve(input) || input === "/") throw new ClusterStateError("unsafe-path");
++  return input;
++}
++
++/** Reuse the existing descriptor-relative scanner, selecting conservative
++ * logical/allocated accounting (including separate hardlinks). No hashing,
++ * file content reads, parallel workers, or background scan is started here.
++ * Any truncated/unreadable/unmanaged/special/unsupported-link inventory is
++ * incomplete and must block admission rather than undercounting. */
++export async function measureManagedDataset(root: string, options: {
++  signal: AbortSignal; maxEntries?: number; maxMs?: number;
++  onProgress?: (entries: number) => void;
++}) {
++  safePath(root);
++  let largestFile = 0;
++  const maxEntries = options.maxEntries ?? 1_000_000;
++  const maxMs = options.maxMs ?? 15 * 60_000;
++  if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0 || maxEntries > 10_000_000 ||
++      !Number.isSafeInteger(maxMs) || maxMs <= 0 || maxMs > 60 * 60_000) throw new ClusterStateError("invalid");
++  const result = await scanStorage(root, [], {
++    ...options, maxEntries, maxMs, accounting: "replication",
++    onFileBytes: size => { largestFile = Math.max(largestFile, size); },
++  });
++  if (result.limit || Object.values(result.skipped).some(amount => amount !== 0) ||
++      !Number.isSafeInteger(result.totalBytes) || !Number.isSafeInteger(largestFile)) {
++    throw new ClusterStateError("conflict");
++  }
++  return { bytes: result.totalBytes, stagingBytes: largestFile, entries: result.entriesScanned + 1 };
++}
++
++type MountInfo = { id: string; device: string; root: string; point: string; fs: string; writable: boolean };
++function decodeMountPath(value: string) {
++  return value.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
++}
++function findMount(raw: string, id: string): MountInfo {
++  for (const line of raw.split("\n")) {
++    const [left, right] = line.split(" - ");
++    if (!left || !right) continue;
++    const fields = left.split(" ");
++    if (fields[0] !== id || fields.length < 6 || !/^\d+:\d+$/.test(fields[2])) continue;
++    return { id, device: fields[2], root: decodeMountPath(fields[3]), point: decodeMountPath(fields[4]),
++      fs: right.split(" ")[0], writable: fields[5].split(",").includes("rw") };
++  }
++  throw new ClusterStateError("conflict");
++}
++
++/** Open each path segment through a held descriptor and no-follow, so a
++ * concurrent symlink replacement cannot divert the probe outside its root. */
++async function openDirectory(input: string): Promise<FileHandle> {
++  safePath(input);
++  let current = await open("/", DIR_FLAGS);
++  try {
++    for (const segment of input.split("/").filter(Boolean)) {
++      const next = await open(path.join(fdPath(current), segment), DIR_FLAGS);
++      await current.close();
++      current = next;
++    }
++    return current;
++  } catch {
++    await current.close();
++    throw new ClusterStateError("unsafe-path");
++  }
++}
++
++async function emptyDirectory(handle: FileHandle): Promise<boolean> {
++  const dir = await opendir(fdPath(handle));
++  try { return await dir.read() === null; }
++  finally { await dir.close(); }
++}
++
++/** A tiny, explicit, isolated capability probe ONLY in a confirmed empty,
++ * admin-selected target. Never touches existing files or recursively deletes.
++ * For native root service, verify arbitrary UID/GID and permission retention. */
++async function probeCapabilities(handle: FileHandle): Promise<{ unixOwnership: boolean; caseSensitive: boolean }> {
++  const name = `.homeio-ha-probe-${randomUUID()}`;
++  const location = path.join(fdPath(handle), name);
++  await mkdir(location, { mode: 0o700 });
++  const probe = await open(location, DIR_FLAGS);
++  let first = false, second = false;
++  try {
++    const upperPath = path.join(fdPath(probe), "Case");
++    const file = await open(upperPath, "wx", 0o600);
++    first = true;
++    let unixOwnership = false;
++    try {
++      await file.writeFile("HA capability probe", "utf8");
++      if (process.getuid?.() === 0) {
++        await file.chown(65534, 65534);
++        await file.chmod(0o640);
++        const stat = await file.stat();
++        unixOwnership = stat.uid === 65534 && stat.gid === 65534 && (stat.mode & 0o777) === 0o640;
++      }
++      await file.sync();
++    } finally { await file.close(); }
++    const lower = await open(path.join(fdPath(probe), "case"), "wx", 0o600);
++    second = true;
++    await lower.close();
++    return { unixOwnership, caseSensitive: true };
++  } finally {
++    try {
++      if (second) await unlink(path.join(fdPath(probe), "case"));
++      if (first) await unlink(path.join(fdPath(probe), "Case"));
++    } finally {
++      await probe.close();
++      await rmdir(location);
++    }
++  }
++}
++
++/** Report per-filesystem identity (mount device shared by bind aliases),
++ * current usable bytes/inodes and canonical path within that filesystem.
++ * Initial supported target types are ext4/XFS; pooled/dynamic/network/FAT
++ * storage must not be miscounted or assumed to preserve Linux semantics.
++ * Explicit writeProbe only on an empty directory, otherwise capabilities
++ * remain false until a trusted local probe verifies them. */
++export async function measureTargetDirectory(input: string, options: { writeProbe: boolean }) {
++  const canonical = safePath(input);
++  const handle = await openDirectory(canonical);
++  try {
++    const info = await readFile(`/proc/self/fdinfo/${handle.fd}`, "utf8");
++    const id = /^mnt_id:\s*(\d+)/m.exec(info)?.[1];
++    if (!id) throw new ClusterStateError("conflict");
++    const mount = findMount(await readMountInfo(), id);
++    const relative = path.relative(mount.point, canonical);
++    if (relative.startsWith("..") || path.isAbsolute(relative)) throw new ClusterStateError("unsafe-path");
++    const filesystemPath = path.posix.join(mount.root, relative).replace(/^\/+/, "");
++    // Never give the admission workflow an entire filesystem root.
++    if (!filesystemPath || filesystemPath === ".") throw new ClusterStateError("unsafe-path");
++    const existing = await emptyDirectory(handle) ? "empty" as const : "unknown" as const;
++    const localPersistent = supported.has(mount.fs) && mount.writable;
++    let capabilities = { unixOwnership: false, caseSensitive: false };
++    if (localPersistent && existing === "empty" && options.writeProbe) {
++      try { capabilities = await probeCapabilities(handle); }
++      catch { throw new ClusterStateError("conflict"); }
++    }
++    // After the probe, re-check that the directory still refers to the path
++    // and is empty before returning approval inputs.
++    const actual = await handle.stat({ bigint: true });
++    const rechecked = await openDirectory(canonical);
++    try {
++      const atPath = await rechecked.stat({ bigint: true });
++      const recheckInfo = await readFile(`/proc/self/fdinfo/${rechecked.fd}`, "utf8");
++      if (actual.dev !== atPath.dev || actual.ino !== atPath.ino ||
++          /^mnt_id:\s*(\d+)/m.exec(recheckInfo)?.[1] !== id ||
++          (existing === "empty" && !await emptyDirectory(handle))) throw new ClusterStateError("conflict");
++    } finally { await rechecked.close(); }
++    const fs = await statfs(fdPath(handle), { bigint: true });
++    return {
++      filesystemId: `dev-${mount.device}`,
++      mountId: mount.id, filesystemPath, existing,
++      totalBytes: count(fs.bsize * fs.blocks), availableBytes: count(fs.bsize * fs.bavail),
++      availableInodes: fs.files === 0n ? null : count(fs.ffree),
++      localPersistent, ...capabilities,
++    };
++  } finally { await handle.close(); }
++}
+diff --git a/lib/server/modules/system/storage-analysis-scan.ts b/lib/server/modules/system/storage-analysis-scan.ts
+--- a/lib/server/modules/system/storage-analysis-scan.ts
++++ b/lib/server/modules/system/storage-analysis-scan.ts
+@@ -64,6 +64,8 @@
+   maxEntries?: number;
+   maxMs?: number;
+   mountInfo?: string;
++  accounting?: "replication";
++  onFileBytes?: (bytes: number) => void;
+ };
+ 
+ /** Descriptor-relative, read-only traversal. Never open file contents or follow links.
+@@ -81,6 +83,11 @@
+   const mountPoints = new Map(mounts.map((mount) => [mount.point, mount]));
+   const deadline = performance.now() + (options.maxMs ?? 30_000);
+   const seenHardLinks = new Set<string>();
++  // Replication conservatively accounts logical sparse size and separate
++  // hardlink copies; the original allocated-space UI behavior is unchanged.
++  const sizeFor = (stat: BigIntStats) => options.accounting === "replication"
++    ? Number(stat.size > stat.blocks * 512n ? stat.size : stat.blocks * 512n)
++    : allocated(stat);
+   const result: StorageAnalysisResult = {
+     path: [...parts], totalBytes: 0, folders: [], otherFolderBytes: 0, otherFolderCount: 0,
+     filesBytes: 0, filesCount: 0, entriesScanned: 0,
+@@ -210,7 +217,7 @@
+               result.skipped.unreadable++;
+               continue;
+             }
+-            folderBytes = allocated(opened) + await walk(child, entryPath, depth + 1, false);
++            folderBytes = sizeFor(opened) + await walk(child, entryPath, depth + 1, false);
+           } catch (error) {
+             options.signal.throwIfAborted();
+             if (error instanceof StorageAnalysisError) result.skipped.mounts++;
+@@ -222,7 +229,7 @@
+           bytes += folderBytes;
+           if (collect) addFolder({ name: entry.name, bytes: folderBytes });
+         } else if (stat.isFile()) {
+-          if (stat.nlink > 1n) {
++          if (stat.nlink > 1n && options.accounting !== "replication") {
+             const key = `${stat.dev}:${stat.ino}`;
+             if (seenHardLinks.has(key)) {
+               result.skipped.hardLinks++;
+@@ -230,7 +237,8 @@
+             }
+             seenHardLinks.add(key);
+           }
+-          const size = allocated(stat);
++          const size = sizeFor(stat);
++          if (options.accounting === "replication") options.onFileBytes?.(size);
+           bytes += size;
+           if (collect) {
+             result.filesBytes += size;
+@@ -248,6 +256,7 @@
+ 
+   try {
+     result.totalBytes = await walk(current, path.join(root, ...parts), parts.length, true);
++    if (options.accounting === "replication") result.totalBytes += sizeFor(await current.stat({ bigint: true }));
+     options.signal.throwIfAborted();
+     result.completedAt = new Date().toISOString();
+     return result;
