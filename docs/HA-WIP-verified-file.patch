@@ -1,0 +1,421 @@
+diff --git a/docs/HA-PROGRESS.md b/docs/HA-PROGRESS.md
+index ab1ec7d..0fffc9d 100644
+--- a/docs/HA-PROGRESS.md
++++ b/docs/HA-PROGRESS.md
+@@ -134,3 +134,14 @@ Repository instructions read (AGENTS.md, doc/contributing.md, doc/conventions.md
+ - Host-local 128-event durable audit ring, fixed 64 KiB store cap, sequence/cursor gap reporting, strict milestone/reason/UUID/numeric fields only. No unrestricted messages, paths, tokens, raw errors or per-chunk logging. Actual audit integration at operation transitions, authorized support export and alerts remain pending; no background activity when unused.
+ - Demand-driven process-local replication budget: one active operation, one <=256 KiB chunk, adjustable 64 KiB/s–128 MiB/s (default 8 MiB/s), cancellation, capacity callback at start and at most 16 MiB or 5 s of ongoing work between checks. No queued work or idle timers. A blocked/failed chunk cannot be bypassed by the same operation, stale gate rejects, and even a discarded in-flight promise holds the gate until it settles. Adapter must cooperate with cancellation and enforce declared chunk size; durable cross-process operation locks, actual storage check and workload fencing remain separate gates.
+ - Focused 67/67 HA tests across 18 files passed. Final targeted ESLint and full typecheck passed; full precommit/prepush pending. No dependencies, production integration, file/DB replication or failover yet.
++
++## Admission/status/audit/resource milestone — published
++- Normal full precommit passed 2,454/2,454 tests across 427 files, lint-staged passed; normal prepush production build, typecheck and server build succeeded. Published identical verified tree 6a5c768f854879fc7759cdc8480e38db95d9acca as 8c0d0aba87f0ce27bb4be43ac61f9b64016b8740. Previous checkpoint patches superseded.
++
++## Phase 7a — explicit database policy
++- Classified all 31 current Homeio tables and every settings column as shared, node-local, derived or adapter-required. Exact table/column name coverage rejects added/missing/duplicate/unreviewed schema members. Actual Drizzle schema coverage test, including settings. Users/TOTP, app stacks, file history, encrypted integrations, scheduler and ingress remain adapter-required; sessions, pairing codes, node-local network identity are never copied. No live DB access, SQL, raw copy authorization, token or key transfer. Runtime DB introspection, exact type/FK/migration checks, transactional adapters and safe local management remain required.
++- 3/3 dedicated data-policy tests, targeted ESLint and full typecheck passed. No dependencies or production integration. Next: explicit approved file root/layout and verified staged data transfer, along with authenticated preflight evidence and DB adapter work.
++
++## Phase 8a — isolated verified file staging
++- Actual bounded byte transfer to private host-local staging via existing descriptor-relative no-follow directory opener. Exact UUID object, length and SHA-256, 256 KiB chunks through replication budget, private file mode, partial-write handling, fsync and atomic no-replace hardlink publication. No peer-controlled filesystem path. Corrupt/short/cancelled transfer cannot publish a partial file, and existing files/symlinks are not overwritten. An ambiguous crash during publication requires explicit revalidation; this is not a complete replica checkpoint or data activation mechanism.
++- 4/4 dedicated actual filesystem tests passed on Node 22.24.0, targeted ESLint and full typecheck passed. Test environment uses local disposable filesystem, not real ext4/XFS multi-host setup. Next: revalidate staged objects for interrupted-transfer recovery, then durable manifests/approved roots and consistent DB checkpoint coordination. No production or new dependencies.
+diff --git a/lib/server/modules/ha/__tests__/data-policy.test.ts b/lib/server/modules/ha/__tests__/data-policy.test.ts
+new file mode 100644
+index 0000000..1dc800f
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/data-policy.test.ts
+@@ -0,0 +1,45 @@
++import { getTableColumns, getTableName, is, Table } from "drizzle-orm";
++import { describe, expect, it } from "vitest";
++import * as schema from "@/lib/server/db/schema";
++import { assertDataPolicyCoverage, settingDisposition, tableDisposition } from "../data-policy";
++
++const inventory = Object.values(schema).filter(value => is(value, Table)).map(table => ({
++  name: getTableName(table),
++  columns: Object.values(getTableColumns(table)).map(column => column.name),
++}));
++
++describe("HA explicit data classification", () => {
++  it("covers the actual Drizzle schema including every mixed settings field", () => {
++    expect(inventory.length).toBeGreaterThan(20);
++    expect(() => assertDataPolicyCoverage(inventory)).not.toThrow();
++    for (const column of inventory.find(table => table.name === "settings")!.columns) {
++      expect(["shared", "local", "adapter", "derived"]).toContain(settingDisposition(column));
++    }
++  });
++
++  it("fails closed on any added, removed, duplicate or changed table/column", () => {
++    expect(() => assertDataPolicyCoverage([...inventory, { name: "new", columns: ["id"] }])).toThrow();
++    expect(() => assertDataPolicyCoverage(inventory.slice(1))).toThrow();
++    expect(() => assertDataPolicyCoverage([...inventory, inventory[0]])).toThrow();
++    const changed = inventory.map(table => table.name === "settings" ?
++      { ...table, columns: [...table.columns, "new_secret"] } : table);
++    expect(() => assertDataPolicyCoverage(changed)).toThrow();
++    const duplicate = inventory.map(table => table.name === "users" ?
++      { ...table, columns: [...table.columns.slice(1), table.columns[1]] } : table);
++    expect(() => assertDataPolicyCoverage(duplicate)).toThrow();
++  });
++
++  it("keeps sessions, pairing, node identity and runtime credentials out of blind copy", () => {
++    expect(tableDisposition("sessions")).toBe("local");
++    expect(tableDisposition("pairing_codes")).toBe("local");
++    expect(tableDisposition("users")).toBe("adapter");
++    expect(tableDisposition("file_versions")).toBe("adapter");
++    expect(tableDisposition("app_stacks")).toBe("adapter");
++    expect(settingDisposition("telemetry_instance_id")).toBe("local");
++    expect(settingDisposition("vpn_json")).toBe("local");
++    expect(settingDisposition("cloudflare_tunnel_enabled")).toBe("adapter");
++    expect(settingDisposition("cloudflare_tunnel_token_ciphertext")).toBe("adapter");
++    expect(() => tableDisposition("__proto__")).toThrow();
++    expect(() => settingDisposition("new_secret")).toThrow();
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/verified-file.test.ts b/lib/server/modules/ha/__tests__/verified-file.test.ts
+new file mode 100644
+index 0000000..363982a
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/verified-file.test.ts
+@@ -0,0 +1,77 @@
++import { createHash, randomUUID } from "node:crypto";
++import { mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { HA_CHUNK_BYTES, ReplicationBudget } from "../resource-budget";
++import { stageVerifiedFile } from "../verified-file";
++
++let root: string;
++let directory: string;
++let budget: ReplicationBudget;
++const content = Buffer.alloc(HA_CHUNK_BYTES * 2 + 19, 42);
++const digest = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
++
++beforeEach(async () => {
++  root = await mkdtemp(join(tmpdir(), "homeio-ha-file-"));
++  directory = join(root, "stage");
++  await mkdir(directory, { mode: 0o700 });
++  budget = new ReplicationBudget(128 * 1024 * 1024);
++});
++afterEach(async () => { await rm(root, { recursive: true, force: true }); });
++
++function stage(expected = { id: randomUUID(), bytes: content.length, sha256: digest(content) },
++  readChunk = vi.fn(async (offset: number, bytes: number, _signal: AbortSignal) => content.subarray(offset, offset + bytes)),
++  signal = new AbortController().signal,
++) {
++  return budget.run(signal, async () => {}, gate =>
++    stageVerifiedFile({ directory, expected, gate, readChunk, signal }));
++}
++
++describe("verified HA staging file", () => {
++  it("streams bounded exact chunks, commits only verified bytes and keeps private mode", async () => {
++    const expected = { id: randomUUID(), bytes: content.length, sha256: digest(content) };
++    const reader = vi.fn(async (offset: number, bytes: number) => content.subarray(offset, offset + bytes));
++    await expect(stage(expected, reader)).resolves.toEqual(expected);
++    expect(reader.mock.calls.map(call => call.slice(0, 2))).toEqual([
++      [0, HA_CHUNK_BYTES], [HA_CHUNK_BYTES, HA_CHUNK_BYTES], [2 * HA_CHUNK_BYTES, 19],
++    ]);
++    const file = join(directory, "file-" + expected.id);
++    expect(await readFile(file)).toEqual(content);
++    expect((await stat(file)).mode & 0o777).toBe(0o600);
++    expect(await readdir(directory)).toEqual(["file-" + expected.id]);
++  });
++
++  it("rejects corruption, short chunks and cancellation without exposing partial files", async () => {
++    await expect(stage({ id: randomUUID(), bytes: content.length, sha256: "0".repeat(64) })).rejects.toMatchObject({ code: "conflict" });
++    await expect(stage(undefined, vi.fn(async () => Buffer.alloc(1)))).rejects.toMatchObject({ code: "conflict" });
++    const controller = new AbortController();
++    const reader = vi.fn(async () => { controller.abort(); return Buffer.alloc(HA_CHUNK_BYTES); });
++    await expect(stage(undefined, reader, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
++    expect(await readdir(directory)).toEqual([]);
++  });
++
++  it("never overwrites existing data or follows a symlink destination", async () => {
++    const expected = { id: randomUUID(), bytes: content.length, sha256: digest(content) };
++    const existing = join(directory, "file-" + expected.id);
++    const sentinel = join(root, "sentinel");
++    await writeFile(sentinel, "keep");
++    await symlink(sentinel, existing);
++    await expect(stage(expected)).rejects.toMatchObject({ code: "EEXIST" });
++    expect(await readFile(sentinel, "utf8")).toBe("keep");
++    expect(await readdir(directory)).toEqual(["file-" + expected.id]);
++  });
++
++  it("rejects symlink staging roots and supports verified empty files", async () => {
++    const original = directory;
++    directory = join(root, "alias");
++    await symlink(original, directory);
++    await expect(stage()).rejects.toMatchObject({ code: "unsafe-path" });
++    directory = original;
++    const empty = { id: randomUUID(), bytes: 0, sha256: digest(Buffer.alloc(0)) };
++    const reader = vi.fn(async () => Buffer.alloc(0));
++    await expect(stage(empty, reader)).resolves.toEqual(empty);
++    expect(reader).not.toHaveBeenCalled();
++    expect((await stat(join(directory, "file-" + empty.id))).size).toBe(0);
++  });
++});
+diff --git a/lib/server/modules/ha/data-policy.ts b/lib/server/modules/ha/data-policy.ts
+new file mode 100644
+index 0000000..5087b2e
+--- /dev/null
++++ b/lib/server/modules/ha/data-policy.ts
+@@ -0,0 +1,108 @@
++import "server-only";
++
++import { ClusterStateError } from "./state";
++
++type Disposition = "shared" | "local" | "adapter" | "derived";
++type TablePolicy = { disposition: Disposition; columns: string };
++
++/**
++ * Classification, NOT a copy/restore allowlist. "shared" still requires a
++ * verified consistent checkpoint, role guards and FK-safe application.
++ * "adapter" must have explicit field mapping, secret handling, quiescence and
++ * activation rules before it can participate. "local" is never imported from
++ * another host. "derived" is regenerated; it is not copied as live state.
++ *
++ * Exact column inventories deliberately fail closed when schema changes.
++ */
++const tables: Readonly<Record<string, TablePolicy>> = Object.freeze({
++  apps: { disposition: "derived", columns: "id name status updated_at" },
++  users: { disposition: "adapter", columns: "id username password_hash created_at totp_secret totp_enabled totp_backup_codes totp_enrolled_at tour_seen_at password_changed_at" },
++  sessions: { disposition: "local", columns: "id user_id expires_at created_at user_agent ip last_seen_at locked_at" },
++  sign_in_events: { disposition: "local", columns: "id at username ip user_agent outcome" },
++  app_stacks: { disposition: "adapter", columns: "app_id template_name stack_name compose_path status web_ui_port web_ui_url tunnel_subdomain public_access public_rate_limit app_data_root env_json display_name icon_url installed_at updated_at is_up_to_date last_update_check local_digest remote_digest" },
++  app_operations: { disposition: "local", columns: "id app_id action status progress_percent current_step error_message started_at finished_at updated_at" },
++  custom_store_apps: { disposition: "adapter", columns: "app_id name icon_url web_ui_url source_type source_text compose_content repository_url source_url source_ref source_checksum last_imported_at created_at updated_at" },
++  app_health: { disposition: "adapter", columns: "app_id restart_policy max_restarts window_minutes state restart_count window_started_at last_transition_at muted_until created_at updated_at" },
++  container_customizations: { disposition: "adapter", columns: "container_name display_name icon_url dashboard_url updated_at" },
++  desktop_links: { disposition: "shared", columns: "id name url icon_url created_at" },
++  files_network_shares: { disposition: "adapter", columns: "id host share username password_ciphertext password_iv password_tag mount_path created_at updated_at" },
++  file_share_links: { disposition: "adapter", columns: "token path expires_at password_hash allow_download created_at" },
++  files_local_shares: { disposition: "adapter", columns: "id share_name source_path shared_path created_at updated_at" },
++  notifications: { disposition: "adapter", columns: "id title body kind category read created_at" },
++  scheduled_tasks: { disposition: "adapter", columns: "id label task_type task_config cron_expression enabled last_run_at last_run_status last_run_output next_run_at created_at updated_at" },
++  scheduled_task_executions: { disposition: "local", columns: "id task_id status output started_at duration_ms" },
++  settings: { disposition: "adapter", columns: "id appearance_json updated_at google_client_id google_client_secret_ciphertext google_client_secret_iv google_client_secret_tag google_redirect_uri tailscale_tailnet tailscale_api_key_ciphertext tailscale_api_key_iv tailscale_api_key_tag onboarding_state onboarding_step onboarding_completed_at timezone default_storage_root cloudflare_tunnel_enabled cloudflare_tunnel_domain cloudflare_tunnel_token_ciphertext cloudflare_tunnel_token_iv cloudflare_tunnel_token_tag cloudflare_api_token_ciphertext cloudflare_api_token_iv cloudflare_api_token_tag telemetry_enabled telemetry_instance_id do_not_disturb wake_devices_json quiet_hours_json terminal_account smtp_json smtp_password_secret webhooks_secret push_devices_secret offsite_json offsite_password_secret domains_json photos_ml_enabled apps_auto_update mcp_enabled remote_access_json remote_access_token_secret remote_access_account_secret vpn_json update_channel" },
++  files_google_drive_tokens: { disposition: "adapter", columns: "id email display_name access_token_ciphertext access_token_iv access_token_tag refresh_token_ciphertext refresh_token_iv refresh_token_tag expires_at created_at updated_at" },
++  files_trash_entries: { disposition: "adapter", columns: "id trash_path original_path deleted_at" },
++  files_favorites: { disposition: "adapter", columns: "user_id paths updated_at" },
++  file_history_preferences: { disposition: "shared", columns: "user_id settings" },
++  file_versions: { disposition: "adapter", columns: "id user_id path captured_at size_bytes stored_bytes digest payload" },
++  pairing_codes: { disposition: "local", columns: "id code_hash user_id expires_at claimed_at claimed_ip created_at" },
++  mcp_keys: { disposition: "adapter", columns: "id name key_hash key_hint scope created_at last_used_at" },
++  mcp_activity: { disposition: "local", columns: "id key_id tool detail at" },
++  photos: { disposition: "adapter", columns: "id path size_bytes mtime taken_at width height is_video lat lon place camera exposure favorite has_thumb ml_done indexed_at missing_since" },
++  photo_albums: { disposition: "shared", columns: "id name cover_photo_id created_at" },
++  photo_album_items: { disposition: "shared", columns: "album_id photo_id added_at" },
++  photo_embeddings: { disposition: "adapter", columns: "photo_id clip" },
++  photo_people: { disposition: "shared", columns: "id name hidden cover_face_id created_at" },
++  photo_faces: { disposition: "adapter", columns: "id photo_id person_id x1 y1 x2 y2 score embedding" },
++});
++
++/** Mixed settings require field-by-field review. Secret groups are adapters,
++ * never independent copies of ciphertext/IV/tag or the host's env file.
++ * Ingress/schedulers use desired state only after verified ownership. */
++const settingsGroups: Readonly<Record<Disposition, readonly string[]>> = {
++  shared: [
++    "appearance_json", "do_not_disturb", "quiet_hours_json",
++  ],
++  local: [
++    "tailscale_tailnet", "tailscale_api_key_ciphertext", "tailscale_api_key_iv", "tailscale_api_key_tag",
++    "onboarding_state", "onboarding_step", "onboarding_completed_at", "telemetry_enabled", "telemetry_instance_id",
++    "default_storage_root", "terminal_account", "vpn_json", "update_channel",
++  ],
++  derived: ["updated_at"],
++  adapter: [
++    "id", "google_client_id", "google_client_secret_ciphertext", "google_client_secret_iv",
++    "google_client_secret_tag", "google_redirect_uri", "timezone", "cloudflare_tunnel_enabled",
++    "cloudflare_tunnel_domain", "cloudflare_tunnel_token_ciphertext", "cloudflare_tunnel_token_iv",
++    "cloudflare_tunnel_token_tag", "cloudflare_api_token_ciphertext", "cloudflare_api_token_iv",
++    "cloudflare_api_token_tag", "wake_devices_json", "smtp_json", "smtp_password_secret",
++    "webhooks_secret", "push_devices_secret", "offsite_json", "offsite_password_secret",
++    "domains_json", "photos_ml_enabled", "apps_auto_update", "mcp_enabled", "remote_access_json",
++    "remote_access_token_secret", "remote_access_account_secret",
++  ],
++};
++
++type Inventory = { name: string; columns: readonly string[] };
++function exact(expected: readonly string[], actual: readonly string[]): boolean {
++  const actualSet = new Set(actual);
++  return expected.length === actual.length && actualSet.size === actual.length &&
++    new Set(expected).size === expected.length && expected.every(value => actualSet.has(value));
++}
++
++/** Caller must inventory actual application schema through a trusted DB
++ * collector, not peer-supplied names. This checks names only; types, FK,
++ * indexes, schema migration version and adapter compatibility are additional
++ * required checks before a replication transaction. Never interpolate names
++ * into SQL or construct an unvalidated dynamic copy query. */
++export function assertDataPolicyCoverage(inventory: readonly Inventory[]): void {
++  if (!exact(Object.keys(tables), inventory.map(table => table.name))) throw new ClusterStateError("conflict");
++  for (const table of inventory) {
++    if (!exact(tables[table.name].columns.split(" "), table.columns)) throw new ClusterStateError("conflict");
++  }
++  if (!exact(tables.settings.columns.split(" "), Object.values(settingsGroups).flat())) {
++    throw new ClusterStateError("conflict");
++  }
++}
++
++export function tableDisposition(table: string): Disposition {
++  if (!Object.hasOwn(tables, table)) throw new ClusterStateError("invalid");
++  return tables[table].disposition;
++}
++
++export function settingDisposition(column: string): Disposition {
++  for (const [disposition, columns] of Object.entries(settingsGroups)) {
++    if (columns.includes(column)) return disposition as Disposition;
++  }
++  throw new ClusterStateError("invalid");
++}
+diff --git a/lib/server/modules/ha/resource-budget.ts b/lib/server/modules/ha/resource-budget.ts
+index 928976d..c0696cb 100644
+--- a/lib/server/modules/ha/resource-budget.ts
++++ b/lib/server/modules/ha/resource-budget.ts
+@@ -12,7 +12,7 @@ function within(value: number, min: number, max: number) {
+   return Number.isSafeInteger(value) && value >= min && value <= max;
+ }
+ 
+-type ChunkGate = {
++export type ChunkGate = {
+   /** Reserve and pace bytes before reading/writing them. One chunk in flight;
+    * the adapter must obey its declared byte limit and cancellation signal. */
+   chunk<T>(bytes: number, work: (signal: AbortSignal) => Promise<T>): Promise<T>;
+diff --git a/lib/server/modules/ha/storage-measure.ts b/lib/server/modules/ha/storage-measure.ts
+index f0be52d..be21fce 100644
+--- a/lib/server/modules/ha/storage-measure.ts
++++ b/lib/server/modules/ha/storage-measure.ts
+@@ -67,7 +67,7 @@ function findMount(raw: string, id: string): MountInfo {
+ 
+ /** Open each path segment through a held descriptor and no-follow, so a
+  * concurrent symlink replacement cannot divert the probe outside its root. */
+-async function openDirectory(input: string): Promise<FileHandle> {
++export async function openManagedDirectory(input: string): Promise<FileHandle> {
+   safePath(input);
+   let current = await open("/", DIR_FLAGS);
+   try {
+@@ -139,7 +139,7 @@ async function probeCapabilities(handle: FileHandle): Promise<{ unixOwnership: b
+  * remain false until a trusted local probe verifies them. */
+ export async function measureTargetDirectory(input: string, options: { writeProbe: boolean }) {
+   const canonical = safePath(input);
+-  const handle = await openDirectory(canonical);
++  const handle = await openManagedDirectory(canonical);
+   try {
+     const info = await readFile(`/proc/self/fdinfo/${handle.fd}`, "utf8");
+     const id = /^mnt_id:\s*(\d+)/m.exec(info)?.[1];
+@@ -160,7 +160,7 @@ export async function measureTargetDirectory(input: string, options: { writeProb
+     // After the probe, re-check that the directory still refers to the path
+     // and is empty before returning approval inputs.
+     const actual = await handle.stat({ bigint: true });
+-    const rechecked = await openDirectory(canonical);
++    const rechecked = await openManagedDirectory(canonical);
+     try {
+       const atPath = await rechecked.stat({ bigint: true });
+       const recheckInfo = await readFile(`/proc/self/fdinfo/${rechecked.fd}`, "utf8");
+diff --git a/lib/server/modules/ha/verified-file.ts b/lib/server/modules/ha/verified-file.ts
+new file mode 100644
+index 0000000..9e8235f
+--- /dev/null
++++ b/lib/server/modules/ha/verified-file.ts
+@@ -0,0 +1,104 @@
++import "server-only";
++
++import { createHash, randomUUID } from "node:crypto";
++import { constants } from "node:fs";
++import { link, open, unlink, type FileHandle } from "node:fs/promises";
++import { z } from "zod";
++import { openManagedDirectory } from "./storage-measure";
++import { HA_CHUNK_BYTES, type ChunkGate } from "./resource-budget";
++import { ClusterStateError } from "./state";
++
++const descriptor = z.strictObject({
++  id: z.uuid(),
++  bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
++  sha256: z.string().regex(/^[a-f0-9]{64}$/),
++});
++type Descriptor = z.infer<typeof descriptor>;
++type ReadChunk = (offset: number, bytes: number, signal: AbortSignal) => Promise<Uint8Array>;
++
++async function writeAll(file: FileHandle, buffer: Buffer, offset: number, signal: AbortSignal) {
++  let written = 0;
++  while (written < buffer.length) {
++    signal.throwIfAborted();
++    const result = await file.write(buffer, written, buffer.length - written, offset + written);
++    if (result.bytesWritten <= 0) throw new ClusterStateError("conflict");
++    written += result.bytesWritten;
++  }
++}
++
++function missing(error: unknown) {
++  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
++}
++
++/**
++ * Receive one exact manifest object into an already approved, private,
++ * host-local replica staging directory on the intended filesystem.
++ * No arbitrary peer path, live tree modification, replacement or promotion.
++ * The coordinator must authenticate the descriptor and reader, lock the
++ * complete checkpoint, verify filesystem identity, account space and retain
++ * the previous consistent checkpoint until the new one is committed.
++ */
++export async function stageVerifiedFile(options: {
++  directory: string;
++  expected: Descriptor;
++  gate: ChunkGate;
++  readChunk: ReadChunk;
++  signal: AbortSignal;
++}): Promise<{ id: string; bytes: number; sha256: string }> {
++  const parsed = descriptor.safeParse(options.expected);
++  if (!parsed.success) throw new ClusterStateError("invalid");
++  const expected = parsed.data;
++  options.signal.throwIfAborted();
++  const directory = await openManagedDirectory(options.directory);
++  const root = `/proc/self/fd/${directory.fd}`;
++  const temporary = `${root}/.ha-${randomUUID()}.part`;
++  const final = `${root}/file-${expected.id}`;
++  let file: FileHandle | undefined;
++  let created = false;
++  try {
++    const stat = await directory.stat();
++    if ((stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) {
++      throw new ClusterStateError("unsafe-path");
++    }
++    file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
++    created = true;
++    const target = file;
++    const hash = createHash("sha256");
++    for (let offset = 0; offset < expected.bytes;) {
++      const length = Math.min(HA_CHUNK_BYTES, expected.bytes - offset);
++      await options.gate.chunk(length, async signal => {
++        const bytes = await options.readChunk(offset, length, signal);
++        signal.throwIfAborted();
++        if (!(bytes instanceof Uint8Array) || bytes.byteLength !== length) throw new ClusterStateError("conflict");
++        // Copy one bounded chunk so hashing and writing the same bytes cannot
++        // be affected by reuse of a transport adapter's receive buffer.
++        const buffer = Buffer.from(bytes);
++        hash.update(buffer);
++        await writeAll(target, buffer, offset, signal);
++      });
++      offset += length;
++    }
++    if (hash.digest("hex") !== expected.sha256) throw new ClusterStateError("conflict");
++    // Even empty files go through the active resource gate. fsync before
++    // atomic publication; link is no-replace, unlike rename over an old file.
++    await options.gate.chunk(1, async signal => {
++      signal.throwIfAborted();
++      await target.sync();
++      if ((await target.stat()).size !== expected.bytes) throw new ClusterStateError("conflict");
++      signal.throwIfAborted();
++      await link(temporary, final);
++      await unlink(temporary);
++      created = false;
++      await directory.sync();
++    });
++    options.signal.throwIfAborted();
++    return expected;
++  } finally {
++    try {
++      await file?.close();
++      if (created) await unlink(temporary).catch(error => {
++        if (!missing(error)) throw error;
++      });
++    } finally { await directory.close(); }
++  }
++}
