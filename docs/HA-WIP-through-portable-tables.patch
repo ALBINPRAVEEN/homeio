@@ -1,0 +1,256 @@
+diff --git a/docs/HA-PROGRESS.md b/docs/HA-PROGRESS.md
+index 6c493ec..f4bef21 100644
+--- a/docs/HA-PROGRESS.md
++++ b/docs/HA-PROGRESS.md
+@@ -194,3 +194,8 @@ Repository instructions read (AGENTS.md, doc/contributing.md, doc/conventions.md
+ ## Phase 7e — Cloudflare intent and shared settings staging
+ - Reusable DB staging guard checks exact generated checkpoint DB name, local marker/nonce and repeatable-read transaction. Read only selected shared appearance, quiet hours, DND and Cloudflare settings from the same source snapshot as accounts. Validate complete credential triples; decrypt source credentials and seal to the recipient, reencrypt using its own Files credentials key. Target updates only the explicitly selected columns of a caller-seeded singleton in isolated staging and forces the tunnel disabled; returns nonsecret desired enable/domain for separately fenced activation. No Cloudflare API, tunnel or production workload operations.
+ - Real PostgreSQL 16.16 with actual migrations: 6/6 account/catalog/combined ingress tests passed, including 66 accounts, node-local storage/Tailscale/telemetry preservation, separate destination settings key, source partial/unreadable ciphertext rejection, wrong digest/marker, and tampered ingress rollback of staged accounts and settings. Targeted ESLint and full typecheck passed. Remaining mixed settings fields and other data-policy adapters are not replicated yet. No key/session copying, no deployment.
++
++## Phase 7f — eleven explicitly reviewed portable tables
++- Fixed shared-table allowlist, bounded PostgreSQL cursor under the common source transaction, sealed per-record content with exact ordered keys, row/column and digest checks. Raw JSON text preserves PostgreSQL arbitrary-precision JSON numeric values. Restore only to empty tables in the marked staging DB with fixed SQL parameters and normal FK constraints; rollback on failure.
++- Actual PostgreSQL 16.16 integration exported/restored desktop links, file-history settings, photo albums/people and album membership alongside users/ingress. Precision 9007199254740993 preserved. Photo row was an explicit test fixture; actual photo/path/embedding adapters still required. 6/6 real PG tests, targeted lint and typecheck passed.
++- Six additional allowlisted adapters: custom store apps, container customizations, notifications, MCP credentials, scheduled tasks, and app health. Scheduled jobs and autoheal are staged inactive, with desired state retained in sealed records; runtime history and counters are reset. Real PostgreSQL combined integration, lint and typecheck passed. No promotion or workload start is wired yet.
+diff --git a/lib/server/modules/ha/__tests__/user-data-adapter.test.ts b/lib/server/modules/ha/__tests__/user-data-adapter.test.ts
+index 62bc915..60831a5 100644
+--- a/lib/server/modules/ha/__tests__/user-data-adapter.test.ts
++++ b/lib/server/modules/ha/__tests__/user-data-adapter.test.ts
+@@ -14,6 +14,7 @@ import type { CheckpointScope } from "../replica-manifest";
+ import { createRecipientKeyOffer, createSecretSealer, createSecretOpener, type SecretEnvelope } from "../secret-envelope";
+ import { sealPortableUser, openPortableUser, exportPortableUsers, restorePortableUsers, stagingDatabaseName, type PortableUser } from "../user-data-adapter";
+ 
++import { exportPortableTable, restorePortableTable, type PortableTableRow, type TableSnapshot, type PortableTable } from "../portable-table-adapter";
+ import { exportIngressSettings, restoreIngressSettings } from "../ingress-settings-adapter";
+ import { encryptSecret as encryptFileSecret, decryptSecret as decryptFileSecret } from "@/lib/server/modules/files/secrets";
+ 
+@@ -150,6 +151,21 @@ describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () =
+       // Cross the bounded 64-row page boundary to exercise keyset pagination.
+       await from.query("INSERT INTO public.users(id,username,password_hash) SELECT 'bulk-' || lpad(i::text,3,'0'), 'bulk-' || i::text, 'synthetic-hash' FROM generate_series(1,65) i");
+       await from.query("INSERT INTO public.sessions (id, user_id, expires_at) VALUES ('synthetic-session',$1,now() + interval '1 day')", [original.id]);
++      await from.query("INSERT INTO public.desktop_links(id,name,url) VALUES ('link','Example','https://example.invalid')");
++      await from.query("INSERT INTO public.file_history_preferences(user_id,settings) VALUES ($1, '{\"counter\":9007199254740993}')", [original.id]);
++      await from.query("INSERT INTO public.photos(id,path,size_bytes,mtime,taken_at) VALUES ('photo','test.jpg',123,now(),now())");
++      await from.query("INSERT INTO public.photo_albums(id,name,cover_photo_id) VALUES ('album','Test Album','photo')");
++      await from.query("INSERT INTO public.photo_people(id,name,hidden) VALUES ('person','Test Person',true)");
++      await from.query("INSERT INTO public.photo_album_items(album_id,photo_id) VALUES ('album','photo')");
++      await from.query("INSERT INTO public.custom_store_apps(app_id,name,source_type,source_text,compose_content) VALUES ('custom','Test','manual','synthetic','services: {}')");
++      await from.query("INSERT INTO public.container_customizations(container_name,display_name) VALUES ('container','Test Container')");
++      await from.query("INSERT INTO public.notifications(id,title,body) VALUES ('notice','Test','Synthetic history')");
++      await from.query("INSERT INTO public.mcp_keys(id,name,key_hash,key_hint,scope,last_used_at) VALUES ('mcp','Test','synthetic-hash','hint','read',now())");
++      await from.query("INSERT INTO public.scheduled_tasks(id,label,task_type,cron_expression,enabled,last_run_status,next_run_at) VALUES ('task','Test','command','0 3 * * *',true,'success',now())");
++      await from.query("INSERT INTO public.app_health(app_id,restart_policy,state,restart_count,window_started_at) VALUES ('custom','always','healthy',3,now())");
++      const tables: PortableTable[] = ["desktop_links", "file_history_preferences", "photo_albums", "photo_people", "photo_album_items",
++        "custom_store_apps", "container_customizations", "notifications", "mcp_keys", "scheduled_tasks", "app_health"];
++      const shared = new Map<PortableTable, { records: PortableTableRow[]; snapshot: TableSnapshot }>();
+       const records: PortableUser[] = [];
+       const read = await from.connect();
+       let snapshot;
+@@ -158,6 +174,11 @@ describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () =
+         await read.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+         snapshot = await exportPortableUsers(read, sealer, signal(), async record => { records.push(record); });
+         ingress = await exportIngressSettings(read, sealer, signal());
++        for (const table of tables) {
++          const records: PortableTableRow[] = [];
++          const snapshot = await exportPortableTable({ client: read, table, sealer, signal: signal(), emit: async record => { records.push(record); } });
++          shared.set(table, { records, snapshot });
++        }
+         await read.query("COMMIT");
+       } finally { read.release(); }
+       expect(JSON.stringify(ingress)).not.toContain("synthetic-tunnel-token");
+@@ -206,6 +227,15 @@ describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () =
+           records: input(), expected: snapshot, signal: signal() });
+         await expect(restoreIngressSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce,
+           opener, envelope: ingress, signal: signal() })).resolves.toEqual({ tunnelDesiredEnabled: true, domain: "example.invalid" });
++        // The photo row is a test fixture for a separate, not-yet-implemented
++        // photo adapter; album membership retains its real foreign key.
++        await write.query("INSERT INTO public.photos(id,path,size_bytes,mtime,taken_at) VALUES ('photo','test.jpg',123,now(),now())");
++        for (const table of tables) {
++          const dataset = shared.get(table)!;
++          const stream = async function* () { yield* dataset.records; };
++          await expect(restorePortableTable({ client: write, table, checkpointId: scope.checkpointId, localNonce: nonce,
++            opener, records: stream(), expected: dataset.snapshot, signal: signal() })).resolves.toEqual(dataset.snapshot);
++        }
+         await write.query("COMMIT");
+       } finally { write.release(); }
+       const actual = (await to.query("SELECT to_jsonb(u) AS row FROM public.users u WHERE id='synthetic-user'")).rows[0].row;
+@@ -223,6 +253,17 @@ describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () =
+       expect(decryptFileSecret({ ciphertext: settings.cloudflare_api_token_ciphertext,
+         iv: settings.cloudflare_api_token_iv, tag: settings.cloudflare_api_token_tag })).toBe("synthetic-api-token");
+       expect(() => decryptFileSecret(tunnel)).toThrow();
++      expect((await to.query("SELECT url FROM public.desktop_links")).rows[0].url).toBe("https://example.invalid");
++      expect((await to.query("SELECT settings->>'counter' AS counter FROM public.file_history_preferences")).rows[0].counter).toBe("9007199254740993");
++      expect((await to.query("SELECT cover_photo_id FROM public.photo_albums")).rows[0].cover_photo_id).toBe("photo");
++      expect((await to.query("SELECT hidden FROM public.photo_people")).rows[0].hidden).toBe(true);
++      expect((await to.query("SELECT album_id,photo_id FROM public.photo_album_items")).rows[0]).toEqual({ album_id: "album", photo_id: "photo" });
++      expect((await to.query("SELECT compose_content FROM public.custom_store_apps")).rows[0].compose_content).toBe("services: {}");
++      expect((await to.query("SELECT display_name FROM public.container_customizations")).rows[0].display_name).toBe("Test Container");
++      expect((await to.query("SELECT body FROM public.notifications")).rows[0].body).toBe("Synthetic history");
++      expect((await to.query("SELECT key_hash,last_used_at FROM public.mcp_keys")).rows[0]).toEqual({ key_hash: "synthetic-hash", last_used_at: null });
++      expect((await to.query("SELECT enabled,last_run_status,next_run_at FROM public.scheduled_tasks")).rows[0]).toEqual({ enabled: false, last_run_status: null, next_run_at: null });
++      expect((await to.query("SELECT restart_policy,state,restart_count FROM public.app_health")).rows[0]).toEqual({ restart_policy: "no", state: "unknown", restart_count: 0 });
+     } finally {
+       sealer.destroy(); opener.destroy();
+       await Promise.all(pools.map(pool => pool.end()));
+diff --git a/lib/server/modules/ha/portable-table-adapter.ts b/lib/server/modules/ha/portable-table-adapter.ts
+new file mode 100644
+index 0000000..078228b
+--- /dev/null
++++ b/lib/server/modules/ha/portable-table-adapter.ts
+@@ -0,0 +1,157 @@
++import "server-only";
++
++import { createHash } from "node:crypto";
++import type { PoolClient } from "pg";
++import { tableDisposition } from "./data-policy";
++import { assertStagingDatabase, transactionMode } from "./database-stage-guard";
++import type { createSecretSealer, createSecretOpener, SecretEnvelope } from "./secret-envelope";
++import { ClusterStateError } from "./state";
++
++const specs = {
++  desktop_links: { policy: "shared", keys: ["id"], columns: ["id", "name", "url", "icon_url", "created_at"] },
++  file_history_preferences: { policy: "shared", keys: ["user_id"], columns: ["user_id", "settings"] },
++  photo_albums: { policy: "shared", keys: ["id"], columns: ["id", "name", "cover_photo_id", "created_at"] },
++  photo_people: { policy: "shared", keys: ["id"], columns: ["id", "name", "hidden", "cover_face_id", "created_at"] },
++  photo_album_items: { policy: "shared", keys: ["album_id", "photo_id"], columns: ["album_id", "photo_id", "added_at"] },
++  // These are independently reviewed adapters, not a generic dynamic copy.
++  custom_store_apps: { policy: "adapter", keys: ["app_id"], columns: ["app_id", "name", "icon_url", "web_ui_url", "source_type",
++    "source_text", "compose_content", "repository_url", "source_url", "source_ref", "source_checksum", "last_imported_at", "created_at", "updated_at"] },
++  container_customizations: { policy: "adapter", keys: ["container_name"], columns: ["container_name", "display_name", "icon_url", "dashboard_url", "updated_at"] },
++  notifications: { policy: "adapter", keys: ["id"], columns: ["id", "title", "body", "kind", "category", "read", "created_at"] },
++  mcp_keys: { policy: "adapter", keys: ["id"], columns: ["id", "name", "key_hash", "key_hint", "scope", "created_at", "last_used_at"],
++    reset: { last_used_at: "NULL" } },
++  scheduled_tasks: { policy: "adapter", keys: ["id"], columns: ["id", "label", "task_type", "task_config", "cron_expression", "enabled", "last_run_at",
++    "last_run_status", "last_run_output", "next_run_at", "created_at", "updated_at"],
++    reset: { enabled: "false", last_run_at: "NULL", last_run_status: "NULL", last_run_output: "NULL", next_run_at: "NULL" } },
++  app_health: { policy: "adapter", keys: ["app_id"], columns: ["app_id", "restart_policy", "max_restarts", "window_minutes", "state", "restart_count",
++    "window_started_at", "last_transition_at", "muted_until", "created_at", "updated_at"],
++    reset: { restart_policy: "'no'", state: "'unknown'", restart_count: "0", window_started_at: "NULL", last_transition_at: "NULL", muted_until: "NULL" } },
++} as const;
++export type PortableTable = keyof typeof specs;
++type Spec = { policy: "shared" | "adapter"; keys: readonly string[]; columns: readonly string[]; reset?: Readonly<Record<string, string>> };
++type Client = Pick<PoolClient, "query">;
++type Sealer = Pick<Awaited<ReturnType<typeof createSecretSealer>>, "seal">;
++type Opener = Pick<Awaited<ReturnType<typeof createSecretOpener>>, "open">;
++export type PortableTableRow = { keys: string[]; envelope: SecretEnvelope };
++export type TableSnapshot = { table: PortableTable; rows: number; digest: string };
++const MAX_ROWS = 10_000_000;
++const MAX_ROW_BYTES = 64 * 1024;
++function conflict(): never { throw new ClusterStateError("conflict"); }
++function approved(table: PortableTable): Spec {
++  if (!Object.hasOwn(specs, table)) conflict();
++  const spec = specs[table];
++  if (tableDisposition(table) !== spec.policy) conflict();
++  return spec;
++}
++function rowKeys(raw: unknown, spec: Spec): string[] {
++  if (typeof raw !== "string" || Buffer.byteLength(raw) > MAX_ROW_BYTES) conflict();
++  const row: unknown = JSON.parse(raw);
++  if (!row || typeof row !== "object" || Array.isArray(row)) conflict();
++  const data = row as Record<string, unknown>;
++  if (Object.keys(data).length !== spec.columns.length || !spec.columns.every(column => Object.hasOwn(data, column))) conflict();
++  return spec.keys.map(key => {
++    const value = data[key];
++    if (typeof value !== "string" || !value.length || Buffer.byteLength(value) > 1024 || value.includes("\0")) conflict();
++    return value;
++  });
++}
++function label(table: PortableTable, keys: readonly string[]) {
++  return "shared:" + table + ":" + createHash("sha256").update(JSON.stringify(keys)).digest("hex");
++}
++function ordered(previous: string[] | undefined, current: string[]) {
++  if (!previous) return;
++  for (let i = 0; i < current.length; i++) {
++    const cmp = Buffer.compare(Buffer.from(previous[i]), Buffer.from(current[i]));
++    if (cmp < 0) return;
++    if (cmp > 0) conflict();
++  }
++  conflict();
++}
++function hashFor(table: PortableTable) {
++  return createHash("sha256").update(JSON.stringify(["homeio-ha-shared-table-v1", table]) + "\n");
++}
++function recordBytes(record: PortableTableRow) { return JSON.stringify([record.keys, record.envelope]) + "\n"; }
++
++/** Explicit reviewed data-table allowlist only. One bounded PostgreSQL cursor within
++ * the common read-only snapshot, fixed SQL identifiers from the local spec.
++ * Preserve raw JSON text (including arbitrary-precision JSON numeric values).
++ */
++export async function exportPortableTable(options: {
++  client: Client; table: PortableTable; sealer: Sealer; signal: AbortSignal;
++  emit: (row: PortableTableRow) => Promise<void>;
++}): Promise<TableSnapshot> {
++  const { client, table, sealer, signal, emit } = options;
++  try {
++    const spec = approved(table);
++    await transactionMode(client, true);
++    const columns = spec.columns.join(", ");
++    const order = spec.keys.map(key => key + ' COLLATE "C"').join(", ");
++    await client.query(`DECLARE homeio_ha_shared_cursor NO SCROLL CURSOR FOR
++      SELECT CASE WHEN octet_length(to_jsonb(r)::text) <= ${MAX_ROW_BYTES} THEN to_jsonb(r)::text END AS row
++      FROM (SELECT ${columns} FROM public.${table}) r ORDER BY ${order}`);
++    const hash = hashFor(table);
++    let previous: string[] | undefined, rows = 0;
++    for (;;) {
++      signal.throwIfAborted();
++      const page = await client.query<{ row: string | null }>("FETCH FORWARD 64 FROM homeio_ha_shared_cursor");
++      if (!page.rows.length) break;
++      for (const item of page.rows) {
++        signal.throwIfAborted();
++        const keys = rowKeys(item.row, spec);
++        ordered(previous, keys);
++        if (++rows > MAX_ROWS) conflict();
++        const record = { keys, envelope: sealer.seal(label(table, keys), item.row!) };
++        hash.update(recordBytes(record));
++        await emit(record);
++        previous = keys;
++      }
++    }
++    await client.query("CLOSE homeio_ha_shared_cursor");
++    return { table, rows, digest: hash.digest("hex") };
++  } catch { return conflict(); } // Caller rolls back common source snapshot on failure.
++}
++
++/** Exact reviewed columns; insert into an empty, marked staging table only.
++ * Existing FK constraints enforce dependency order, not disabled triggers.
++ * Templates and notices remain inert, MCP last-use cleared; scheduled jobs
++ * and auto-heal stay disabled until the separately fenced activation plan
++ * reconciles their desired state from the authenticated sealed snapshot.
++ * Any failed row/digest rolls back the complete staging transaction.
++ */
++export async function restorePortableTable(options: {
++  client: Client; table: PortableTable; checkpointId: string; localNonce: string; opener: Opener;
++  records: AsyncIterable<PortableTableRow>; expected: TableSnapshot; signal: AbortSignal;
++}) {
++  const { client, table, checkpointId, localNonce, opener, records, expected, signal } = options;
++  try {
++    const spec = approved(table);
++    if (expected.table !== table || !Number.isSafeInteger(expected.rows) || expected.rows < 0 ||
++        expected.rows > MAX_ROWS || !/^[a-f0-9]{64}$/.test(expected.digest)) conflict();
++    await assertStagingDatabase(client, checkpointId, localNonce);
++    if ((await client.query(`SELECT 1 FROM public.${table} LIMIT 1`)).rows.length) conflict();
++    const columns = spec.columns.join(", ");
++    const projection = spec.columns.map(column => spec.reset?.[column] ?? column).join(", ");
++    const hash = hashFor(table);
++    let previous: string[] | undefined, rows = 0;
++    for await (const record of records) {
++      signal.throwIfAborted();
++      if (!Array.isArray(record.keys) || record.keys.length !== spec.keys.length ||
++          record.keys.some(key => typeof key !== "string" || !key.length || Buffer.byteLength(key) > 1024)) conflict();
++      const raw = opener.open(label(table, record.keys), record.envelope);
++      const keys = rowKeys(raw, spec);
++      if (JSON.stringify(keys) !== JSON.stringify(record.keys)) conflict();
++      ordered(previous, keys);
++      if (++rows > expected.rows) conflict();
++      hash.update(recordBytes(record));
++      await client.query(`INSERT INTO public.${table} (${columns}) SELECT ${projection}
++        FROM jsonb_populate_record(NULL::public.${table}, $1::jsonb)`, [raw]);
++      previous = keys;
++    }
++    signal.throwIfAborted();
++    if (rows !== expected.rows || hash.digest("hex") !== expected.digest) conflict();
++    return expected;
++  } catch {
++    await client.query("ROLLBACK").catch(() => undefined);
++    return conflict();
++  }
++}
