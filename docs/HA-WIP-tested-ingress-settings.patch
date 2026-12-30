@@ -1,0 +1,1591 @@
+diff --git a/docs/HA-PROGRESS.md b/docs/HA-PROGRESS.md
+index 9826b8f..6c493ec 100644
+--- a/docs/HA-PROGRESS.md
++++ b/docs/HA-PROGRESS.md
+@@ -177,3 +177,20 @@ Repository instructions read (AGENTS.md, doc/contributing.md, doc/conventions.md
+ ## Phase 7c — PostgreSQL catalog compatibility inventory
+ - Fixed, bounded read-only repeatable-read Postgres catalog queries fingerprint reviewed Homeio table/column names, data types/defaults, constraints, indexes, triggers, migration ledger, server major, locale and extension compatibility. Exact existing table policy, unknown public relations and missing/empty ledger block. Does not read application rows, log catalog expressions, copy secrets, dump or restore databases.
+ - 5/5 focused mocked-Postgres tests passed, targeted ESLint and full typecheck passed. No PostgreSQL server/client or Docker available in this executor: actual SQL and migration compatibility need a disposable real PostgreSQL integration test. Compatible catalog digests are only preflight evidence, never a restore authorization. Next: actual consistent dump/isolated restore, adapters, authenticated transport and runtime orchestration.
++
++## Phase 8h — real authenticated dataset transport
++- Explicit single-dataset private-address HTTPS listener/client using pinned TLS 1.3 mutual authentication, current role/generation/membership/marker/trust checks before, during and after streaming, and signed checkpoint receipt admission on the receiver. Only a locally approved quiesced source/spool and exact scope/offer can be read. No peer-supplied path, shell, credentials, live destination or ownership changes.
++- Bounded sequential binary framing (16 KiB metadata, 256 KiB byte chunks), source descriptor checks, rate/backpressure/capacity gates, streaming manifest reconstruction, exact size/digest verification, private no-replace object publication, target mount/inode binding, complete manifest fsync/no-replace publication. Staging attempts must start empty; failed attempts remain uncommitted for explicit recovery. Complete signed checkpoint reconstruction and actual DB restore validation still required before any activation.
++- Actual loopback mTLS transfer and disposable local filesystem tests passed 20/20 across four suites (including a multi-chunk file, empty file, changed source, revoked target, wrong offer/plan, insufficient capacity, malformed/truncated/oversized frames, wrong SHA, trailing data and replaced staging directory). Targeted ESLint and full typecheck passed in isolated draft checkout. No real multi-host ext4/XFS or Docker workload test. Transfer is not yet wired into a production scheduler/API or manual failover coordinator.
++
++## Phase 7c real PostgreSQL verification
++- Ran two opt-in integration tests against a disposable PostgreSQL 16.16 server using actual Homeio migrations in two new test databases, loopback-only SCRAM authentication. Both passed: matching catalog equality across independent OIDs; added index changes fingerprint; removal restores equality; unknown table or empty migration ledger rejected. Previous mocked PostgreSQL checks remain 5/5. A temporary third-party embedded PostgreSQL binary was unpacked outside the repository only for this test; no runtime dependency or production data/credentials added. This validates the actual catalog SQL, not database data export, restore or takeover.
++
++## Phase 7d — portable encrypted user accounts with actual staged PostgreSQL restore
++- Standby-signed checkpoint-scoped ephemeral X25519 recipient offer with current durable role/trust, freshness and exact scope validation, source ephemeral key, HKDF-SHA256 and AES-256-GCM with field/offer-bound AAD. The account row is sealed to the standby; source key/session key is never exported. Source decrypts the existing TOTP and backup-code hash ciphertext only in memory; target reencrypts them using its own local Homeio key. Reject partial enrolment, unreadable secrets, altered offers/tags, wrong scope, recipient revocation and expired new offers. Recipient key/header must be securely persisted and authenticated by complete checkpoint coordinator; current implementation does not wire key exchange or persistence.
++- Fixed bounded keyset-paginated read-only snapshot export; exact staged DB name plus local checkpoint marker/nonce, fixed parameterized insertion and full ordered snapshot digest verification; failed restore rolls back the staging transaction. No write to production, no sessions imported, no workload activation. Caller must provision isolated database and marker, hold common snapshot and verify whole checkpoint. User accounts are ONE database table adapter; all remaining data policies still need real implementations.
++- 3/3 focused tests and real PostgreSQL 16.16 integration 1/1 passed, using 66 users through 64-row pagination, actual migration schema, separate source and target local encryption keys, existing session left behind, rejected wrong marker and digest with rollback to zero staged users. Targeted lint and full typecheck passed. No standard runtime secret/session logging or new dependencies.
++
++## Phase 7e — Cloudflare intent and shared settings staging
++- Reusable DB staging guard checks exact generated checkpoint DB name, local marker/nonce and repeatable-read transaction. Read only selected shared appearance, quiet hours, DND and Cloudflare settings from the same source snapshot as accounts. Validate complete credential triples; decrypt source credentials and seal to the recipient, reencrypt using its own Files credentials key. Target updates only the explicitly selected columns of a caller-seeded singleton in isolated staging and forces the tunnel disabled; returns nonsecret desired enable/domain for separately fenced activation. No Cloudflare API, tunnel or production workload operations.
++- Real PostgreSQL 16.16 with actual migrations: 6/6 account/catalog/combined ingress tests passed, including 66 accounts, node-local storage/Tailscale/telemetry preservation, separate destination settings key, source partial/unreadable ciphertext rejection, wrong digest/marker, and tampered ingress rollback of staged accounts and settings. Targeted ESLint and full typecheck passed. Remaining mixed settings fields and other data-policy adapters are not replicated yet. No key/session copying, no deployment.
+diff --git a/lib/server/modules/ha/__tests__/database-inventory.integration.test.ts b/lib/server/modules/ha/__tests__/database-inventory.integration.test.ts
+new file mode 100644
+index 0000000..250c9e9
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/database-inventory.integration.test.ts
+@@ -0,0 +1,66 @@
++import { randomUUID } from "node:crypto";
++import { Pool } from "pg";
++import { drizzle } from "drizzle-orm/node-postgres";
++import { migrate } from "drizzle-orm/node-postgres/migrator";
++import { afterAll, beforeAll, describe, expect, it } from "vitest";
++import { inspectHaDatabase } from "../database-inventory";
++
++// Explicit opt-in; fresh test databases on a dedicated loopback PostgreSQL
++// instance. Never put real Homeio production credentials in this variable.
++const testUrl = process.env.HOMEIO_HA_PG_TEST_URL;
++let admin: Pool | undefined, first: Pool | undefined, second: Pool | undefined;
++const names = ["ha_test_" + randomUUID().replaceAll("-", ""), "ha_test_" + randomUUID().replaceAll("-", "")];
++
++async function freshDatabase(url: URL, name: string) {
++  await admin!.query(`CREATE DATABASE "${name}"`);
++  const dbUrl = new URL(url);
++  dbUrl.pathname = "/" + name;
++  const pool = new Pool({ connectionString: dbUrl.toString(), max: 1 });
++  try {
++    await migrate(drizzle(pool), { migrationsFolder: "drizzle" });
++    return pool;
++  } catch (error) {
++    await pool.end();
++    throw error;
++  }
++}
++
++describe.skipIf(!testUrl)("HA actual PostgreSQL catalog compatibility (disposable loopback)", () => {
++  beforeAll(async () => {
++    const url = new URL(testUrl!);
++    if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" ||
++        url.username !== "ha_test" || !url.port || url.port === "5432" ||
++        url.pathname !== "/postgres" || !url.password || url.search || url.hash) {
++      throw new Error("Use a dedicated loopback PostgreSQL test role on a nondefault port.");
++    }
++    admin = new Pool({ connectionString: url.toString(), max: 1 });
++    first = await freshDatabase(url, names[0]);
++    second = await freshDatabase(url, names[1]);
++  }, 60_000);
++  afterAll(async () => {
++    await first?.end();
++    await second?.end();
++    if (admin) {
++      try { for (const name of names) await admin.query(`DROP DATABASE IF EXISTS "${name}"`); }
++      finally { await admin.end(); }
++    }
++  }, 30_000);
++
++  it("accepts matching freshly migrated schemas and detects structural drift", async () => {
++    const baseline = await inspectHaDatabase(first!);
++    expect(baseline.tables).toBe(31);
++    expect(await inspectHaDatabase(second!)).toEqual(baseline);
++    await second!.query("CREATE INDEX ha_test_drift ON public.users(username)");
++    expect((await inspectHaDatabase(second!)).digest).not.toBe(baseline.digest);
++    await second!.query("DROP INDEX public.ha_test_drift");
++    expect(await inspectHaDatabase(second!)).toEqual(baseline);
++  });
++
++  it("rejects an unreviewed extra table and an empty migration ledger", async () => {
++    await second!.query("CREATE TABLE public.ha_test_unknown (id integer)");
++    await expect(inspectHaDatabase(second!)).rejects.toMatchObject({ code: "conflict" });
++    await second!.query("DROP TABLE public.ha_test_unknown");
++    await second!.query("DELETE FROM drizzle.__drizzle_migrations");
++    await expect(inspectHaDatabase(second!)).rejects.toMatchObject({ code: "conflict" });
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/dataset-stream.test.ts b/lib/server/modules/ha/__tests__/dataset-stream.test.ts
+new file mode 100644
+index 0000000..18927f6
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/dataset-stream.test.ts
+@@ -0,0 +1,75 @@
++import { randomUUID, createHash } from "node:crypto";
++import { mkdtemp, readFile, rm, mkdir, rename, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { Readable } from "node:stream";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { ReplicaManifest, type ManifestScope, type ManifestEntry } from "../replica-manifest";
++import { receiveDataset, type DatasetOffer } from "../dataset-stream";
++import { inspectManagedRoot } from "../storage-measure";
++import { ReplicationBudget } from "../resource-budget";
++
++let root: string, target: string;
++const meta = { mode: 0o700, uid: 0, gid: 0, mtimeNs: "0" };
++const content = Buffer.from("sample");
++const scope: ManifestScope = { version: 1, clusterId: randomUUID(), sourceNodeId: randomUUID(), targetNodeId: randomUUID(),
++  generation: 1, checkpointId: randomUUID(), previousCheckpointDigest: null, planDigest: "f".repeat(64), datasetId: "files" };
++const entries: ManifestEntry[] = [
++  { ...meta, path: "", kind: "directory" },
++  { ...meta, path: "file", kind: "file", bytes: content.length, sha256: createHash("sha256").update(content).digest("hex") },
++];
++const builder = new ReplicaManifest(scope);
++for (const entry of entries) builder.append(entry);
++const offer: DatasetOffer = { scope, summary: builder.finish(), maxSpoolBytes: 1024 * 1024 };
++function frame(entry: unknown) {
++  const record = Buffer.from(JSON.stringify(entry));
++  const len = Buffer.alloc(4); len.writeUInt32BE(record.length);
++  return Buffer.concat([len, record]);
++}
++const frames = () => [frame(entries[0]), frame(entries[1]), content, Buffer.alloc(4)];
++beforeEach(async () => { root = await mkdtemp(join(tmpdir(), "homeio-ha-dataset-")); target = join(root, "stage"); await mkdir(target, { mode: 0o700 }); });
++afterEach(async () => { await rm(root, { recursive: true, force: true }); });
++async function receive(chunks: Buffer[], dir = awaitRoot(), override = offer) {
++  const signal = new AbortController().signal;
++  const directory = await dir;
++  return new ReplicationBudget(128 * 1024 * 1024).run(signal, async () => {}, gate =>
++    receiveDataset({ stream: Readable.from(chunks), directory, offer: override, gate, signal }));
++}
++function awaitRoot() { return inspectManagedRoot(target); }
++
++describe("HA bounded dataset frame receiver", () => {
++  it("handles frame fragmentation and refuses trailing data, truncated data and wrong hashes", async () => {
++    const cases = [
++      [...frames(), Buffer.from("trailing")],
++      frames().slice(0, 3),
++      [frame(entries[0]), frame(entries[1]), Buffer.from("broken"), Buffer.alloc(4)],
++    ];
++    for (const chunks of cases) {
++      await expect(receive(chunks)).rejects.toThrow();
++      await expect(readFile(join(target, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++      await rm(target, { recursive: true }); await mkdir(target, { mode: 0o700 });
++    }
++    const bytes = Buffer.concat(frames());
++    const fragmented = [...bytes].map(byte => Buffer.from([byte]));
++    expect(await receive(fragmented)).toEqual(offer.summary);
++  });
++
++  it("rejects claimed sizes beyond the authorized manifest and oversized metadata", async () => {
++    const oversized = Buffer.alloc(4); oversized.writeUInt32BE(16 * 1024 + 1);
++    await expect(receive([oversized])).rejects.toThrow();
++    await expect(receive([frame(entries[0]), frame({ ...entries[1], bytes: 10_000_000 })])).rejects.toThrow();
++    await expect(readFile(join(target, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++
++  it("never overwrites another attempt or writes to a replaced directory", async () => {
++    await writeFile(join(target, "existing"), "untouched");
++    await expect(receive(frames())).rejects.toThrow();
++    expect(await readFile(join(target, "existing"), "utf8")).toBe("untouched");
++    const original = awaitRoot();
++    await original;
++    await rename(target, join(root, "old"));
++    await mkdir(target, { mode: 0o700 });
++    await expect(receive(frames(), original)).rejects.toThrow();
++    await expect(readFile(join(target, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/replica-transport.test.ts b/lib/server/modules/ha/__tests__/replica-transport.test.ts
+new file mode 100644
+index 0000000..90f65fb
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/replica-transport.test.ts
+@@ -0,0 +1,124 @@
++import { randomUUID } from "node:crypto";
++import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
++import { createServer } from "node:net";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
++import { NodeIdentityStore, inspectPeerCertificate, type NodeIdentity, type PeerCertificate } from "../node-identity";
++import { markerForState } from "../enrollment-marker";
++import { type ClusterState, parseClusterState } from "../state";
++import { type OperationalStatusContext } from "../operational-status";
++import { type ManifestScope } from "../replica-manifest";
++import { assembleCheckpointSet } from "../checkpoint-set";
++import { createCheckpointReceipt } from "../checkpoint-receipt";
++import { type DatasetOffer } from "../dataset-stream";
++import { startReplicaDatasetListener, fetchReplicaDataset } from "../replica-transport";
++import { inspectManagedRoot } from "../storage-measure";
++import { consumeSourceInventory } from "../source-inventory";
++import { runHaInventory } from "@/lib/server/platform/ha-inventory";
++import { ReplicationBudget } from "../resource-budget";
++
++let certRoot: string, root: string, a: NodeIdentity, b: NodeIdentity;
++let primary: ClusterState, standby: ClusterState;
++let primaryTrust: PeerCertificate[], standbyTrust: PeerCertificate[];
++let source: OperationalStatusContext, target: OperationalStatusContext;
++type Root = Awaited<ReturnType<typeof inspectManagedRoot>>;
++let src: Root, spool: Root, dst: Root, offer: DatasetOffer;
++let close: (() => Promise<void>) | undefined;
++const data = Buffer.alloc(600 * 1024, 7);
++const signal = () => new AbortController().signal;
++const budget = () => new ReplicationBudget(128 * 1024 * 1024);
++const limits = { entries: 100, spoolBytes: 1024 * 1024, bytesPerSecond: 128 * 1024 * 1024, children: 100, reserveBytes: 0 };
++const expected = { planDigest: "b".repeat(64), previousCheckpointDigest: null };
++
++async function port() {
++  const server = createServer();
++  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
++  const address = server.address();
++  if (!address || typeof address === "string") throw new Error("test socket");
++  await new Promise<void>(resolve => server.close(() => resolve()));
++  return address.port;
++}
++beforeAll(async () => {
++  certRoot = await mkdtemp(join(tmpdir(), "homeio-ha-transport-certs-"));
++  a = await new NodeIdentityStore(join(certRoot, "a")).initialize(randomUUID());
++  b = await new NodeIdentityStore(join(certRoot, "b")).initialize(randomUUID());
++});
++afterAll(async () => { await rm(certRoot, { recursive: true, force: true }); });
++beforeEach(async () => {
++  close = undefined;
++  root = await mkdtemp(join(tmpdir(), "homeio-ha-transport-"));
++  for (const dir of ["src", "manifest", "target"]) await mkdir(join(root, dir), { mode: 0o700 });
++  await mkdir(join(root, "src", "nested"));
++  await writeFile(join(root, "src", "nested", "data"), data);
++  await writeFile(join(root, "src", "empty"), "");
++  src = await inspectManagedRoot(join(root, "src"));
++  spool = await inspectManagedRoot(join(root, "manifest"));
++  dst = await inspectManagedRoot(join(root, "target"));
++  const membership = { clusterId: randomUUID(), generation: 2, primaryNodeId: a.nodeId, members: [a.nodeId, b.nodeId] };
++  primary = parseClusterState({ version: 1, nodeId: a.nodeId, revision: 1, role: "primary", membership, operation: null });
++  standby = parseClusterState({ ...primary, nodeId: b.nodeId, role: "standby" });
++  primaryTrust = [inspectPeerCertificate(b.certificate, b.nodeId)];
++  standbyTrust = [inspectPeerCertificate(a.certificate, a.nodeId)];
++  source = { local: a, pairing: { activeTrust: async () => primaryTrust }, loadState: async () => primary, loadMarker: async () => markerForState(primary) };
++  target = { local: b, pairing: { activeTrust: async () => standbyTrust }, loadState: async () => standby, loadMarker: async () => markerForState(standby) };
++  const scope: ManifestScope = { version: 1, clusterId: membership.clusterId, generation: 2, sourceNodeId: a.nodeId, targetNodeId: b.nodeId,
++    checkpointId: randomUUID(), ...expected, datasetId: "files" };
++  await runHaInventory(src, spool, limits, signal());
++  const summary = await consumeSourceInventory({ spool, scope, signal: signal(), maxSpoolBytes: limits.spoolBytes });
++  offer = { scope, summary, maxSpoolBytes: limits.spoolBytes };
++});
++afterEach(async () => { await close?.(); await rm(root, { recursive: true, force: true }); });
++
++async function setup() {
++  const { datasetId: _dataset, ...scope } = offer.scope;
++  // Second synthetic manifest represents a separately validated DB dump in
++  // the receipt. This transport test does not exercise actual PostgreSQL.
++  const db = { scope: { ...scope, datasetId: "db" }, summary: {
++    digest: "c".repeat(64), entries: 2, files: 1, bytes: 16, largestFile: 16,
++  } };
++  const set = assembleCheckpointSet({ scope, homeioDatabaseDatasetId: "db", expectedDatasets: [
++    { datasetId: "files", kind: "files", consistency: "quiesced" },
++    { datasetId: "db", kind: "database-checkpoint", consistency: "logical-dump" },
++  ], manifests: [{ scope: offer.scope, summary: offer.summary }, db] });
++  const receipt = await createCheckpointReceipt(source, set, expected.planDigest);
++  const endpoint = { host: "127.0.0.1", port: await port() };
++  close = (await startReplicaDatasetListener({ ...source, endpoint, root: src, spool, offer, budget: budget(), signal: signal() })).close;
++  return { ...target, endpoint, directory: dst, offer, budget: budget(), receipt, expected, signal: signal(), checkCapacity: async () => {} };
++}
++
++describe("HA private authenticated dataset transport", () => {
++  it("moves real source bytes and a canonical manifest over pinned mTLS", async () => {
++    const options = await setup();
++    expect(await fetchReplicaDataset(options)).toEqual(offer.summary);
++    const actual = await consumeSourceInventory({ spool: dst, scope: offer.scope, maxSpoolBytes: offer.maxSpoolBytes, signal: signal(),
++      onEntry: async (entry, descriptor) => {
++        if (!descriptor) return;
++        expect(await readFile(join(dst.path, "file-" + descriptor.id))).toEqual(entry.path === "empty" ? Buffer.alloc(0) : data);
++      },
++    });
++    expect(actual).toEqual(offer.summary);
++  });
++
++  it("rejects revoked target trust and never publishes a target manifest", async () => {
++    const options = await setup();
++    primaryTrust = [];
++    await expect(fetchReplicaDataset(options)).rejects.toMatchObject({ code: "conflict" });
++    await expect(readFile(join(dst.path, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++
++  it("rejects an altered offer, receipt plan or changed source", async () => {
++    const options = await setup();
++    await expect(fetchReplicaDataset({ ...options, offer: { ...offer, maxSpoolBytes: offer.maxSpoolBytes - 1 } })).rejects.toThrow();
++    await expect(fetchReplicaDataset({ ...options, expected: { ...expected, planDigest: "a".repeat(64) } })).rejects.toThrow();
++    await writeFile(join(src.path, "nested", "data"), "changed");
++    await expect(fetchReplicaDataset(options)).rejects.toThrow();
++    await expect(readFile(join(dst.path, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++
++  it("fails without publishing when the receiver capacity gate rejects", async () => {
++    const options = await setup();
++    await expect(fetchReplicaDataset({ ...options, checkCapacity: async () => { throw new Error("space"); } })).rejects.toThrow();
++    await expect(readFile(join(dst.path, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++});
+diff --git a/lib/server/modules/ha/__tests__/user-data-adapter.test.ts b/lib/server/modules/ha/__tests__/user-data-adapter.test.ts
+new file mode 100644
+index 0000000..62bc915
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/user-data-adapter.test.ts
+@@ -0,0 +1,233 @@
++import { randomUUID, randomBytes } from "node:crypto";
++import { mkdtemp, rm } from "node:fs/promises";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { Pool } from "pg";
++import { drizzle } from "drizzle-orm/node-postgres";
++import { migrate } from "drizzle-orm/node-postgres/migrator";
++import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++import { NodeIdentityStore, inspectPeerCertificate, type NodeIdentity, type PeerCertificate } from "../node-identity";
++import { markerForState } from "../enrollment-marker";
++import { parseClusterState } from "../state";
++import { type OperationalStatusContext } from "../operational-status";
++import type { CheckpointScope } from "../replica-manifest";
++import { createRecipientKeyOffer, createSecretSealer, createSecretOpener, type SecretEnvelope } from "../secret-envelope";
++import { sealPortableUser, openPortableUser, exportPortableUsers, restorePortableUsers, stagingDatabaseName, type PortableUser } from "../user-data-adapter";
++
++import { exportIngressSettings, restoreIngressSettings } from "../ingress-settings-adapter";
++import { encryptSecret as encryptFileSecret, decryptSecret as decryptFileSecret } from "@/lib/server/modules/files/secrets";
++
++const { env } = vi.hoisted(() => ({ env: { AUTH_SESSION_SECRET: "synthetic-source-session-key-for-test", AUTH_TOTP_ENCRYPTION_KEY: undefined } }));
++vi.mock("@/lib/server/env", () => ({ serverEnv: env }));
++import { encryptSecret, decryptSecret } from "@/lib/server/modules/auth/totp-crypto";
++
++const SOURCE_KEY = "synthetic-source-session-key-for-test";
++const TARGET_KEY = "synthetic-target-session-key-for-test";
++const secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
++const codes = JSON.stringify(["synthetic-hashed-backup-code"]);
++const stamp = "2026-01-01T00:00:00.000Z";
++let root: string, a: NodeIdentity, b: NodeIdentity;
++let primaryTrust: PeerCertificate[], standbyTrust: PeerCertificate[];
++let source: OperationalStatusContext, target: OperationalStatusContext, scope: CheckpointScope;
++const signal = () => new AbortController().signal;
++
++beforeAll(async () => {
++  root = await mkdtemp(join(tmpdir(), "homeio-ha-users-"));
++  a = await new NodeIdentityStore(join(root, "a")).initialize(randomUUID());
++  b = await new NodeIdentityStore(join(root, "b")).initialize(randomUUID());
++});
++afterAll(async () => { await rm(root, { recursive: true, force: true }); });
++afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
++beforeEach(() => {
++  env.AUTH_SESSION_SECRET = SOURCE_KEY;
++  const membership = { clusterId: randomUUID(), generation: 2, primaryNodeId: a.nodeId, members: [a.nodeId, b.nodeId] };
++  const primary = parseClusterState({ version: 1, nodeId: a.nodeId, revision: 1, role: "primary", membership, operation: null });
++  const standby = parseClusterState({ ...primary, nodeId: b.nodeId, role: "standby" });
++  primaryTrust = [inspectPeerCertificate(b.certificate, b.nodeId)];
++  standbyTrust = [inspectPeerCertificate(a.certificate, a.nodeId)];
++  source = { local: a, pairing: { activeTrust: async () => primaryTrust }, loadState: async () => primary, loadMarker: async () => markerForState(primary) };
++  target = { local: b, pairing: { activeTrust: async () => standbyTrust }, loadState: async () => standby, loadMarker: async () => markerForState(standby) };
++  scope = { version: 1, clusterId: membership.clusterId, generation: 2, sourceNodeId: a.nodeId, targetNodeId: b.nodeId,
++    checkpointId: randomUUID(), previousCheckpointDigest: null, planDigest: "a".repeat(64) };
++});
++
++function user() {
++  return { id: "synthetic-user", username: "test-only", password_hash: "synthetic-password-hash", created_at: stamp,
++    totp_secret: encryptSecret(secret), totp_enabled: true, totp_backup_codes: encryptSecret(codes),
++    totp_enrolled_at: stamp, tour_seen_at: null, password_changed_at: stamp };
++}
++
++describe("HA portable encrypted accounts", () => {
++  it("rewraps authenticator and recovery data under the destination's local key", async () => {
++    const session = await createRecipientKeyOffer(target, scope);
++    const sealer = await createSecretSealer(source, session.offer, scope);
++    const opener = await createSecretOpener(target, session, sealer.header);
++    try {
++      const original = user();
++      const wrapped = sealPortableUser(original, sealer);
++      expect(JSON.stringify(wrapped)).not.toContain(secret);
++      expect(JSON.stringify(wrapped)).not.toContain(original.password_hash);
++      expect(JSON.stringify(wrapped)).not.toContain(codes);
++      env.AUTH_SESSION_SECRET = TARGET_KEY;
++      const imported = openPortableUser(wrapped, opener);
++      expect(imported.totp_enabled).toBe(true);
++      expect(imported.password_hash).toBe(original.password_hash);
++      expect(decryptSecret(imported.totp_secret!)).toBe(secret);
++      expect(decryptSecret(imported.totp_backup_codes!)).toBe(codes);
++      expect(() => decryptSecret(original.totp_secret)).toThrow();
++      expect(() => openPortableUser({ ...wrapped, id: "different-user" }, opener)).toThrow("HA state: conflict");
++      expect(() => openPortableUser({ ...wrapped, envelope: { ...wrapped.envelope, tag: "A".repeat(22) } }, opener)).toThrow("HA state: conflict");
++    } finally { sealer.destroy(); opener.destroy(); }
++    expect(() => sealer.seal("test", "closed")).toThrow();
++  });
++
++  it("rejects altered, wrong-scope, expired and revoked recipient offers", async () => {
++    const session = await createRecipientKeyOffer(target, scope);
++    await expect(createSecretSealer(source, { ...session.offer, signature: "A".repeat(86) }, scope)).rejects.toMatchObject({ code: "conflict" });
++    await expect(createSecretSealer(source, session.offer, { ...scope, checkpointId: randomUUID() })).rejects.toMatchObject({ code: "conflict" });
++    vi.spyOn(Date, "now").mockReturnValue(session.offer.expiresAt + 1);
++    await expect(createSecretSealer(source, session.offer, scope)).rejects.toMatchObject({ code: "conflict" });
++    vi.restoreAllMocks();
++    primaryTrust = [];
++    await expect(createSecretSealer(source, session.offer, scope)).rejects.toMatchObject({ code: "conflict" });
++  });
++
++  it("fails closed on partially enrolled or unreadable source TOTP data", async () => {
++    const session = await createRecipientKeyOffer(target, scope);
++    const sealer = await createSecretSealer(source, session.offer, scope);
++    try {
++      const row = user();
++      expect(() => sealPortableUser({ ...row, totp_enabled: false }, sealer)).toThrow("HA state: conflict");
++      expect(() => sealPortableUser({ ...row, totp_secret: null }, sealer)).toThrow("HA state: conflict");
++      env.AUTH_SESSION_SECRET = TARGET_KEY;
++      expect(() => sealPortableUser(row, sealer)).toThrow("HA state: conflict");
++    } finally { sealer.destroy(); }
++  });
++});
++
++const testUrl = process.env.HOMEIO_HA_PG_TEST_URL;
++describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () => {
++  it("exports users and ingress from one consistent DB, restores only to marked staging with destination keys, without sessions", async () => {
++    const url = new URL(testUrl!);
++    if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" || url.username !== "ha_test" ||
++        !url.port || url.port === "5432" || url.pathname !== "/postgres" || !url.password || url.search || url.hash) {
++      throw new Error("Use a dedicated loopback PostgreSQL test role on a nondefault port.");
++    }
++    const admin = new Pool({ connectionString: url.toString(), max: 1 });
++    const sourceDb = "ha_test_" + randomUUID().replaceAll("-", "");
++    const targetDb = stagingDatabaseName(scope.checkpointId);
++    const pools: Pool[] = [];
++    const created: string[] = [];
++    const session = await createRecipientKeyOffer(target, scope);
++    const sealer = await createSecretSealer(source, session.offer, scope);
++    const opener = await createSecretOpener(target, session, sealer.header);
++    try {
++      for (const name of [sourceDb, targetDb]) {
++        await admin.query(`CREATE DATABASE "${name}"`);
++        created.push(name);
++        const local = new URL(url); local.pathname = "/" + name;
++        const pool = new Pool({ connectionString: local.toString(), max: 1 }); pools.push(pool);
++        await migrate(drizzle(pool), { migrationsFolder: "drizzle" });
++      }
++      const [from, to] = pools;
++      const original = user();
++      const sourceFileKey = randomBytes(32).toString("base64");
++      const targetFileKey = randomBytes(32).toString("base64");
++      vi.stubEnv("FILES_CREDENTIALS_KEY", sourceFileKey);
++      const tunnel = encryptFileSecret("synthetic-tunnel-token");
++      const api = encryptFileSecret("synthetic-api-token");
++      await from.query(`INSERT INTO public.settings (id) VALUES ('singleton') ON CONFLICT DO NOTHING`);
++      await from.query(`UPDATE public.settings SET appearance_json='{"theme":"dark"}', quiet_hours_json='{"enabled":true}',
++        do_not_disturb=true, cloudflare_tunnel_enabled=true, cloudflare_tunnel_domain='example.invalid',
++        cloudflare_tunnel_token_ciphertext=$1, cloudflare_tunnel_token_iv=$2, cloudflare_tunnel_token_tag=$3,
++        cloudflare_api_token_ciphertext=$4, cloudflare_api_token_iv=$5, cloudflare_api_token_tag=$6,
++        tailscale_tailnet='source-local.invalid' WHERE id='singleton'`,
++        [tunnel.ciphertext, tunnel.iv, tunnel.tag, api.ciphertext, api.iv, api.tag]);
++      await to.query("INSERT INTO public.settings (id) VALUES ('singleton') ON CONFLICT DO NOTHING");
++      await to.query("UPDATE public.settings SET tailscale_tailnet='standby-local.invalid', telemetry_instance_id='target-local', default_storage_root='/standby', cloudflare_tunnel_enabled=true WHERE id='singleton'");
++      await from.query("INSERT INTO public.users (id, username, password_hash, created_at, totp_secret, totp_enabled, totp_backup_codes, totp_enrolled_at, password_changed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
++        [original.id, original.username, original.password_hash, stamp, original.totp_secret, true, original.totp_backup_codes, stamp, stamp]);
++      // Cross the bounded 64-row page boundary to exercise keyset pagination.
++      await from.query("INSERT INTO public.users(id,username,password_hash) SELECT 'bulk-' || lpad(i::text,3,'0'), 'bulk-' || i::text, 'synthetic-hash' FROM generate_series(1,65) i");
++      await from.query("INSERT INTO public.sessions (id, user_id, expires_at) VALUES ('synthetic-session',$1,now() + interval '1 day')", [original.id]);
++      const records: PortableUser[] = [];
++      const read = await from.connect();
++      let snapshot;
++      let ingress!: SecretEnvelope;
++      try {
++        await read.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++        snapshot = await exportPortableUsers(read, sealer, signal(), async record => { records.push(record); });
++        ingress = await exportIngressSettings(read, sealer, signal());
++        await read.query("COMMIT");
++      } finally { read.release(); }
++      expect(JSON.stringify(ingress)).not.toContain("synthetic-tunnel-token");
++      expect(JSON.stringify(ingress)).not.toContain("source-local.invalid");
++      const badSource = await from.connect();
++      try {
++        // A partially encrypted credential group must never be silently cleared.
++        await badSource.query("UPDATE public.settings SET cloudflare_tunnel_token_tag=NULL WHERE id='singleton'");
++        await badSource.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++        await expect(exportIngressSettings(badSource, sealer, signal())).rejects.toMatchObject({ code: "conflict" });
++        await badSource.query("ROLLBACK");
++        await badSource.query("UPDATE public.settings SET cloudflare_tunnel_token_tag=$1 WHERE id='singleton'", [tunnel.tag]);
++        vi.stubEnv("FILES_CREDENTIALS_KEY", targetFileKey);
++        await badSource.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++        await expect(exportIngressSettings(badSource, sealer, signal())).rejects.toMatchObject({ code: "conflict" });
++        await badSource.query("ROLLBACK");
++      } finally { badSource.release(); }
++      expect(snapshot.rows).toBe(66);
++      expect(JSON.stringify(records)).not.toContain(secret);
++      const nonce = randomBytes(32).toString("hex");
++      await to.query("CREATE SCHEMA homeio_ha_stage");
++      await to.query("CREATE TABLE homeio_ha_stage.marker (checkpoint_id text NOT NULL, nonce text NOT NULL)");
++      await to.query("INSERT INTO homeio_ha_stage.marker VALUES ($1,$2)", [scope.checkpointId, nonce]);
++      const write = await to.connect();
++      env.AUTH_SESSION_SECRET = TARGET_KEY;
++      vi.stubEnv("FILES_CREDENTIALS_KEY", targetFileKey);
++      const input = async function* () { yield* records; };
++      try {
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await expect(restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: "0".repeat(64), opener,
++          records: input(), expected: snapshot, signal: signal() })).rejects.toMatchObject({ code: "conflict" });
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await expect(restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener,
++          records: input(), expected: { ...snapshot, digest: "0".repeat(64) }, signal: signal() })).rejects.toMatchObject({ code: "conflict" });
++        expect((await write.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(0);
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await expect(restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener,
++          records: input(), expected: snapshot, signal: signal() })).resolves.toEqual(snapshot);
++        // The account and ingress adapters share this same isolated transaction.
++        await expect(restoreIngressSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce,
++          opener, envelope: { ...ingress, tag: "A".repeat(22) }, signal: signal() })).rejects.toMatchObject({ code: "conflict" });
++        expect((await write.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(0);
++        expect((await write.query("SELECT cloudflare_tunnel_enabled AS enabled FROM public.settings WHERE id='singleton'")).rows[0].enabled).toBe(true);
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener,
++          records: input(), expected: snapshot, signal: signal() });
++        await expect(restoreIngressSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce,
++          opener, envelope: ingress, signal: signal() })).resolves.toEqual({ tunnelDesiredEnabled: true, domain: "example.invalid" });
++        await write.query("COMMIT");
++      } finally { write.release(); }
++      const actual = (await to.query("SELECT to_jsonb(u) AS row FROM public.users u WHERE id='synthetic-user'")).rows[0].row;
++      expect(actual.password_hash).toBe(original.password_hash);
++      expect(decryptSecret(actual.totp_secret)).toBe(secret);
++      expect(decryptSecret(actual.totp_backup_codes)).toBe(codes);
++      expect((await to.query("SELECT 1 FROM public.sessions")).rows).toHaveLength(0);
++      expect((await to.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(66);
++      const settings = (await to.query("SELECT * FROM public.settings WHERE id='singleton'")).rows[0];
++      expect(settings).toMatchObject({ appearance_json: { theme: "dark" }, do_not_disturb: true,
++        quiet_hours_json: { enabled: true }, cloudflare_tunnel_enabled: false, cloudflare_tunnel_domain: "example.invalid",
++        tailscale_tailnet: "standby-local.invalid", telemetry_instance_id: "target-local", default_storage_root: "/standby" });
++      expect(decryptFileSecret({ ciphertext: settings.cloudflare_tunnel_token_ciphertext,
++        iv: settings.cloudflare_tunnel_token_iv, tag: settings.cloudflare_tunnel_token_tag })).toBe("synthetic-tunnel-token");
++      expect(decryptFileSecret({ ciphertext: settings.cloudflare_api_token_ciphertext,
++        iv: settings.cloudflare_api_token_iv, tag: settings.cloudflare_api_token_tag })).toBe("synthetic-api-token");
++      expect(() => decryptFileSecret(tunnel)).toThrow();
++    } finally {
++      sealer.destroy(); opener.destroy();
++      await Promise.all(pools.map(pool => pool.end()));
++      try { for (const name of created) await admin.query(`DROP DATABASE "${name}"`); }
++      finally { await admin.end(); }
++    }
++  }, 60_000);
++});
+diff --git a/lib/server/modules/ha/database-stage-guard.ts b/lib/server/modules/ha/database-stage-guard.ts
+new file mode 100644
+index 0000000..16a3996
+--- /dev/null
++++ b/lib/server/modules/ha/database-stage-guard.ts
+@@ -0,0 +1,28 @@
++import "server-only";
++import type { PoolClient } from "pg";
++import { z } from "zod";
++import { ClusterStateError } from "./state";
++type Client = Pick<PoolClient, "query">;
++function conflict(): never { throw new ClusterStateError("conflict"); }
++export async function transactionMode(client: Client, readonly: boolean) {
++  const result = await client.query<{ isolation: string; readonly: string }>(
++    "SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS readonly");
++  if (result.rows[0]?.isolation !== "repeatable read" || result.rows[0]?.readonly !== (readonly ? "on" : "off")) conflict();
++}
++
++export function stagingDatabaseName(checkpointId: string) {
++  const parsed = z.uuid().safeParse(checkpointId);
++  if (!parsed.success || parsed.data !== parsed.data.toLowerCase()) conflict();
++  return "homeio_ha_stage_" + parsed.data.replaceAll("-", "");
++}
++
++export async function assertStagingDatabase(client: Client, checkpointId: string, localNonce: string) {
++  if (!/^[a-f0-9]{64}$/.test(localNonce)) conflict();
++  await transactionMode(client, false);
++  const database = await client.query<{ name: string }>("SELECT current_database() AS name");
++  if (database.rows[0]?.name !== stagingDatabaseName(checkpointId)) conflict();
++  const marker = await client.query<{ checkpoint_id: string; nonce: string }>(
++    "SELECT checkpoint_id, nonce FROM homeio_ha_stage.marker LIMIT 2");
++  if (marker.rows.length !== 1 || marker.rows[0].checkpoint_id !== checkpointId ||
++      marker.rows[0].nonce !== localNonce) conflict();
++}
+diff --git a/lib/server/modules/ha/dataset-stream.ts b/lib/server/modules/ha/dataset-stream.ts
+new file mode 100644
+index 0000000..3fe5b80
+--- /dev/null
++++ b/lib/server/modules/ha/dataset-stream.ts
+@@ -0,0 +1,199 @@
++import "server-only";
++
++import { constants } from "node:fs";
++import { link, open, opendir, readFile, unlink, type FileHandle } from "node:fs/promises";
++import { randomUUID } from "node:crypto";
++import { type Readable } from "node:stream";
++import { z } from "zod";
++import { ReplicaManifest, parseManifestEntry, manifestScopeSchema, type ManifestScope, type ManifestSummary } from "./replica-manifest";
++import { consumeSourceInventory, recheckInventoryRoot } from "./source-inventory";
++import { withSourceFile } from "./source-file";
++import { stageVerifiedFile } from "./verified-file";
++import { HA_CHUNK_BYTES, type ChunkGate } from "./resource-budget";
++import { type inspectManagedRoot, openManagedDirectory } from "./storage-measure";
++import { ClusterStateError } from "./state";
++
++const MAX_RECORD = 16 * 1024;
++const MAX_SPOOL = 256 * 1024 * 1024;
++type Root = Awaited<ReturnType<typeof inspectManagedRoot>>;
++const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
++const summarySchema = z.strictObject({
++  digest: z.string().regex(/^[a-f0-9]{64}$/), entries: count.min(1).max(10_000_000),
++  files: count, bytes: count, largestFile: count,
++}).refine(s => s.files < s.entries && s.largestFile <= s.bytes &&
++  BigInt(s.bytes) <= BigInt(s.files) * BigInt(s.largestFile));
++
++export type DatasetOffer = { scope: ManifestScope; summary: ManifestSummary; maxSpoolBytes: number };
++export function validateDatasetOffer(input: DatasetOffer): DatasetOffer {
++  const result = z.strictObject({ scope: manifestScopeSchema, summary: summarySchema,
++    maxSpoolBytes: z.number().int().min(1).max(MAX_SPOOL) }).safeParse(input);
++  if (!result.success) throw new ClusterStateError("invalid");
++  return result.data;
++}
++
++function assertSummary(actual: ManifestSummary, expected: ManifestSummary) {
++  if (actual.digest !== expected.digest || actual.entries !== expected.entries ||
++      actual.files !== expected.files || actual.bytes !== expected.bytes ||
++      actual.largestFile !== expected.largestFile) throw new ClusterStateError("conflict");
++}
++
++function frame(record: Buffer) {
++  if (!record.length || record.length > MAX_RECORD) throw new ClusterStateError("invalid");
++  const size = Buffer.alloc(4);
++  size.writeUInt32BE(record.length);
++  return Buffer.concat([size, record]);
++}
++
++/** Sequential framed source: each bounded manifest record followed by exactly
++ * that object's raw bytes. Only a complete matching manifest emits EOF.
++ * Writer awaits real backpressure; source is an approved quiesced snapshot.
++ */
++export async function sendDataset(options: {
++  root: Root; spool: Root; offer: DatasetOffer; gate: ChunkGate; signal: AbortSignal;
++  write: (bytes: Buffer, signal: AbortSignal) => Promise<void>;
++}) {
++  const { root, spool, gate, signal, write } = options;
++  const offer = validateDatasetOffer(options.offer);
++  await recheckInventoryRoot(root);
++  const summary = await consumeSourceInventory({ spool, scope: offer.scope, signal,
++    maxSpoolBytes: offer.maxSpoolBytes,
++    onEntry: async (entry, descriptor) => {
++      const data = frame(Buffer.from(JSON.stringify(entry), "utf8"));
++      await gate.chunk(data.length, chunkSignal => write(data, chunkSignal));
++      if (!descriptor || entry.kind !== "file") return;
++      await withSourceFile({ root, entry, expected: descriptor, signal }, async read => {
++        for (let offset = 0; offset < descriptor.bytes;) {
++          const length = Math.min(HA_CHUNK_BYTES, descriptor.bytes - offset);
++          await gate.chunk(length, async chunkSignal => write(await read(offset, length, chunkSignal), chunkSignal));
++          offset += length;
++        }
++      });
++    },
++  });
++  assertSummary(summary, offer.summary);
++  await recheckInventoryRoot(root);
++  await gate.chunk(4, chunkSignal => write(Buffer.alloc(4), chunkSignal));
++  signal.throwIfAborted();
++  return summary;
++}
++
++/** Exact-length consumption of Node socket chunks, one bounded read at a
++ * time. No buffering of whole files or unbounded network frames. */
++class ExactReader {
++  private chunk: Buffer = Buffer.alloc(0);
++  private offset = 0;
++  private readonly iterator: AsyncIterator<unknown>;
++  constructor(stream: Readable) { this.iterator = stream[Symbol.asyncIterator](); }
++
++  private async next(signal: AbortSignal) {
++    signal.throwIfAborted();
++    const result = await this.iterator.next();
++    signal.throwIfAborted();
++    if (result.done) return false;
++    if (!Buffer.isBuffer(result.value) || !result.value.length || result.value.length > HA_CHUNK_BYTES) {
++      throw new ClusterStateError("invalid");
++    }
++    this.chunk = result.value;
++    this.offset = 0;
++    return true;
++  }
++
++  async read(length: number, signal: AbortSignal): Promise<Buffer> {
++    if (!Number.isSafeInteger(length) || length < 1 || length > HA_CHUNK_BYTES) throw new ClusterStateError("invalid");
++    const value = Buffer.alloc(length);
++    let written = 0;
++    while (written < length) {
++      if (this.offset === this.chunk.length && !await this.next(signal)) throw new ClusterStateError("conflict");
++      const n = Math.min(length - written, this.chunk.length - this.offset);
++      this.chunk.copy(value, written, this.offset, this.offset + n);
++      this.offset += n;
++      written += n;
++    }
++    return value;
++  }
++
++  async end(signal: AbortSignal) {
++    if (this.offset !== this.chunk.length || await this.next(signal)) throw new ClusterStateError("conflict");
++  }
++}
++
++/** Ingest actual bytes into private checkpoint staging only. The caller's
++ * offer and scope are bound to an admitted checkpoint; a dataset result is
++ * not a complete/signed checkpoint or a database restore authorization.
++ * Manifest is retained for later metadata restoration and revalidation.
++ */
++export async function receiveDataset(options: {
++  stream: Readable; directory: Root; offer: DatasetOffer; gate: ChunkGate; signal: AbortSignal;
++}) {
++  const { stream, directory, gate, signal } = options;
++  const offer = validateDatasetOffer(options.offer);
++  await recheckInventoryRoot(directory);
++  const anchor = await openManagedDirectory(directory.path);
++  const folder = `/proc/self/fd/${anchor.fd}`;
++  const temp = `${folder}/.manifest-${randomUUID()}.part`;
++  let file: FileHandle | undefined;
++  let created = false;
++  try {
++    const rootStat = await anchor.stat({ bigint: true });
++    const mount = /^mnt_id:\s*(\d+)/m.exec(await readFile(`/proc/self/fdinfo/${anchor.fd}`, "utf8"))?.[1];
++    if (mount !== directory.mountId || rootStat.ino.toString() !== directory.inode || (rootStat.mode & 0o077n) ||
++        (process.getuid && rootStat.uid !== BigInt(process.getuid()))) throw new ClusterStateError("unsafe-path");
++    // A failed attempt may leave verified objects. Never silently mix them
++    // with a new attempt: recovery needs a separate explicit journal path.
++    const entries = await opendir(folder);
++    try { if (await entries.read()) throw new ClusterStateError("conflict"); }
++    finally { await entries.close(); }
++    file = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
++    created = true;
++    const summary = await receiveEntries(new ExactReader(stream), file, directory, offer, gate, signal);
++    await file.sync();
++    await recheckInventoryRoot(directory);
++    signal.throwIfAborted();
++    await link(temp, `${folder}/manifest.ndjson`);
++    await unlink(temp);
++    created = false;
++    await anchor.sync();
++    await recheckInventoryRoot(directory);
++    signal.throwIfAborted();
++    return summary;
++  } finally {
++    try {
++      await file?.close();
++      if (created) await unlink(temp);
++    } finally { await anchor.close(); }
++  }
++}
++
++async function receiveEntries(reader: ExactReader, file: FileHandle, directory: Root,
++  offer: DatasetOffer, gate: ChunkGate, signal: AbortSignal) {
++  const builder = new ReplicaManifest(offer.scope, offer.summary.entries);
++  let spoolBytes = 0, bytes = 0, files = 0;
++  for (;;) {
++    const length = (await gate.chunk(4, s => reader.read(4, s))).readUInt32BE();
++    if (!length) break;
++    if (length > MAX_RECORD || spoolBytes + length + 1 > offer.maxSpoolBytes) throw new ClusterStateError("conflict");
++    const record = await gate.chunk(length, s => reader.read(length, s));
++    let raw: unknown;
++    try { raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(record)); }
++    catch { throw new ClusterStateError("invalid"); }
++    const entry = parseManifestEntry(raw);
++    const descriptor = builder.append(entry);
++    const line = Buffer.from(JSON.stringify(entry) + "\n", "utf8");
++    spoolBytes += line.length;
++    if (spoolBytes > offer.maxSpoolBytes) throw new ClusterStateError("invalid");
++    if (descriptor) {
++      bytes += descriptor.bytes;
++      files++;
++      if (!Number.isSafeInteger(bytes) || bytes > offer.summary.bytes ||
++          files > offer.summary.files || descriptor.bytes > offer.summary.largestFile) throw new ClusterStateError("conflict");
++      await stageVerifiedFile({ directory: directory.path, directoryIdentity: directory, expected: descriptor, gate, signal,
++        readChunk: (_offset, n, s) => reader.read(n, s),
++      });
++    }
++    await file.writeFile(line);
++  }
++  await reader.end(signal);
++  const summary = builder.finish();
++  assertSummary(summary, offer.summary);
++  return summary;
++}
+diff --git a/lib/server/modules/ha/ingress-settings-adapter.ts b/lib/server/modules/ha/ingress-settings-adapter.ts
+new file mode 100644
+index 0000000..cf3236e
+--- /dev/null
++++ b/lib/server/modules/ha/ingress-settings-adapter.ts
+@@ -0,0 +1,108 @@
++import "server-only";
++
++import type { PoolClient } from "pg";
++import { z } from "zod";
++import { decryptSecret, encryptSecret } from "@/lib/server/modules/files/secrets";
++import type { createSecretOpener, createSecretSealer, SecretEnvelope } from "./secret-envelope";
++import { transactionMode, assertStagingDatabase } from "./database-stage-guard";
++import { ClusterStateError } from "./state";
++
++type Client = Pick<PoolClient, "query">;
++type Sealer = Pick<Awaited<ReturnType<typeof createSecretSealer>>, "seal">;
++type Opener = Pick<Awaited<ReturnType<typeof createSecretOpener>>, "open">;
++const label = "settings:shared-cloudflare-v1";
++const object = z.record(z.string(), z.unknown());
++const nullable = z.string().min(1).max(16 * 1024).nullable();
++const domain = z.string().min(1).max(253).refine(value =>
++  value === value.toLowerCase() && value.split(".").every(part =>
++    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part))).nullable();
++const common = {
++  appearance_json: object, do_not_disturb: z.boolean(), quiet_hours_json: object,
++  cloudflare_tunnel_enabled: z.boolean(), cloudflare_tunnel_domain: domain,
++};
++const storedSchema = z.strictObject({
++  ...common,
++  cloudflare_tunnel_token_ciphertext: nullable, cloudflare_tunnel_token_iv: nullable, cloudflare_tunnel_token_tag: nullable,
++  cloudflare_api_token_ciphertext: nullable, cloudflare_api_token_iv: nullable, cloudflare_api_token_tag: nullable,
++});
++const portableSchema = z.strictObject({ ...common, tunnelToken: nullable, apiToken: nullable });
++type Portable = z.infer<typeof portableSchema>;
++
++function conflict(): never { throw new ClusterStateError("conflict"); }
++function decode(ciphertext: string | null, iv: string | null, tag: string | null) {
++  if (ciphertext === null && iv === null && tag === null) return null;
++  if (!ciphertext || !iv || !tag) conflict();
++  return decryptSecret({ ciphertext, iv, tag });
++}
++function ready(input: Portable) {
++  if (input.cloudflare_tunnel_enabled && (!input.cloudflare_tunnel_domain || !input.tunnelToken)) conflict();
++}
++
++/** Export only reviewed shared UI preferences and desired Cloudflare config
++ * atomically from the caller's consistent read-only database snapshot. No
++ * node-local identity or other mixed settings fields included. Tokens are
++ * rewrapped to the recipient's key, never sent as source-key ciphertext.
++ */
++export async function exportIngressSettings(client: Client, sealer: Sealer, signal: AbortSignal) {
++  try {
++    signal.throwIfAborted();
++    await transactionMode(client, true);
++    const result = await client.query<{ row: unknown }>(`
++      SELECT CASE WHEN octet_length(to_jsonb(s)::text) <= 65536 THEN to_jsonb(s) END AS row
++      FROM (SELECT appearance_json, do_not_disturb, quiet_hours_json,
++        cloudflare_tunnel_enabled, cloudflare_tunnel_domain,
++        cloudflare_tunnel_token_ciphertext, cloudflare_tunnel_token_iv, cloudflare_tunnel_token_tag,
++        cloudflare_api_token_ciphertext, cloudflare_api_token_iv, cloudflare_api_token_tag
++        FROM public.settings WHERE id = 'singleton') s`);
++    if (result.rows.length !== 1) conflict();
++    const stored = storedSchema.parse(result.rows[0].row);
++    const portable = portableSchema.parse({
++      appearance_json: stored.appearance_json, do_not_disturb: stored.do_not_disturb, quiet_hours_json: stored.quiet_hours_json,
++      cloudflare_tunnel_enabled: stored.cloudflare_tunnel_enabled, cloudflare_tunnel_domain: stored.cloudflare_tunnel_domain,
++      tunnelToken: decode(stored.cloudflare_tunnel_token_ciphertext, stored.cloudflare_tunnel_token_iv, stored.cloudflare_tunnel_token_tag),
++      apiToken: decode(stored.cloudflare_api_token_ciphertext, stored.cloudflare_api_token_iv, stored.cloudflare_api_token_tag),
++    });
++    ready(portable);
++    signal.throwIfAborted();
++    return sealer.seal(label, JSON.stringify(portable));
++  } catch { return conflict(); }
++}
++
++function encode(plain: string | null) {
++  return plain ? encryptSecret(plain) : { ciphertext: null, iv: null, tag: null };
++}
++
++/** Restore only into independently provisioned marked staging database.
++ * Preserve the local settings row and every nonselected column; tunnel flag
++ * ALWAYS false on staging, even when source desired ingress is enabled.
++ * Return desired state (nonsecret) for a separately fenced promotion step.
++ * No process starts, Cloudflare API calls or writes to live target settings.
++ */
++export async function restoreIngressSettings(options: {
++  client: Client; checkpointId: string; localNonce: string; opener: Opener;
++  envelope: SecretEnvelope; signal: AbortSignal;
++}) {
++  const { client, checkpointId, localNonce, opener, envelope, signal } = options;
++  try {
++    signal.throwIfAborted();
++    await assertStagingDatabase(client, checkpointId, localNonce);
++    const desired = portableSchema.parse(JSON.parse(opener.open(label, envelope)));
++    ready(desired);
++    const token = encode(desired.tunnelToken), api = encode(desired.apiToken);
++    const result = await client.query(`
++      UPDATE public.settings SET appearance_json=$1::jsonb, do_not_disturb=$2, quiet_hours_json=$3::jsonb,
++        cloudflare_tunnel_enabled=false, cloudflare_tunnel_domain=$4,
++        cloudflare_tunnel_token_ciphertext=$5, cloudflare_tunnel_token_iv=$6, cloudflare_tunnel_token_tag=$7,
++        cloudflare_api_token_ciphertext=$8, cloudflare_api_token_iv=$9, cloudflare_api_token_tag=$10
++      WHERE id = 'singleton'`, [
++      JSON.stringify(desired.appearance_json), desired.do_not_disturb, JSON.stringify(desired.quiet_hours_json),
++      desired.cloudflare_tunnel_domain, token.ciphertext, token.iv, token.tag, api.ciphertext, api.iv, api.tag,
++    ]);
++    if (result.rowCount !== 1) conflict();
++    signal.throwIfAborted();
++    return { tunnelDesiredEnabled: desired.cloudflare_tunnel_enabled, domain: desired.cloudflare_tunnel_domain };
++  } catch {
++    await client.query("ROLLBACK").catch(() => undefined);
++    return conflict();
++  }
++}
+diff --git a/lib/server/modules/ha/replica-transport.ts b/lib/server/modules/ha/replica-transport.ts
+new file mode 100644
+index 0000000..7f33303
+--- /dev/null
++++ b/lib/server/modules/ha/replica-transport.ts
+@@ -0,0 +1,206 @@
++import "server-only";
++
++import { createHash } from "node:crypto";
++import { createServer, Agent, request } from "node:https";
++import type { IncomingMessage, ServerResponse } from "node:http";
++import type { Duplex } from "node:stream";
++import type { TLSSocket } from "node:tls";
++import { type DatasetOffer, validateDatasetOffer, sendDataset, receiveDataset } from "./dataset-stream";
++import { type CheckpointReceipt, verifyCheckpointReceipt } from "./checkpoint-receipt";
++import { readOperationalContext, type OperationalStatusContext } from "./operational-status";
++import { authenticatedPeer, peerClientOptions, peerServerOptions } from "./peer-tls";
++import { assertLocalPrivateEndpoint, parsePrivateEndpoint, type PrivateEndpoint } from "./private-endpoint";
++import type { ReplicationBudget } from "./resource-budget";
++import { type inspectManagedRoot } from "./storage-measure";
++import { ClusterStateError } from "./state";
++
++type Root = Awaited<ReturnType<typeof inspectManagedRoot>>;
++type Context = Awaited<ReturnType<typeof readOperationalContext>>;
++const CONTENT_TYPE = "application/vnd.homeio.ha-dataset.v1";
++const IDLE_MS = 30_000;
++const MAX_MS = 12 * 60 * 60_000;
++function reject(): never { throw new ClusterStateError("conflict"); }
++
++function offerPath(offer: DatasetOffer) {
++  return "/ha/v1/dataset/" + createHash("sha256").update(JSON.stringify(offer)).digest("hex");
++}
++
++function checkScope(context: Context, offer: DatasetOffer, source: boolean) {
++  const { state, trust } = context;
++  const { scope } = offer;
++  const local = source ? scope.sourceNodeId : scope.targetNodeId;
++  const remote = source ? scope.targetNodeId : scope.sourceNodeId;
++  if (state.nodeId !== local || state.role !== (source ? "primary" : "standby") || state.operation ||
++      state.membership.clusterId !== scope.clusterId || state.membership.generation !== scope.generation ||
++      state.membership.primaryNodeId !== scope.sourceNodeId || !state.membership.members.includes(remote)) reject();
++  const peers = trust.filter(peer => peer.nodeId === remote);
++  if (peers.length !== 1) reject();
++  return peers[0];
++}
++
++async function reauthorize(options: OperationalStatusContext, offer: DatasetOffer, initial: Context, source: boolean) {
++  const fresh = await readOperationalContext(options);
++  const peer = checkScope(fresh, offer, source);
++  const original = checkScope(initial, offer, source);
++  if (JSON.stringify(fresh.state) !== JSON.stringify(initial.state) || peer.pin !== original.pin) reject();
++  return fresh;
++}
++
++function denied(res: ServerResponse, code = 409) {
++  if (res.destroyed || res.writableEnded) return;
++  if (res.headersSent) { res.destroy(); return; }
++  res.writeHead(code, { "Content-Length": 0, "Cache-Control": "no-store", Connection: "close" });
++  res.end();
++}
++
++/** Explicit, read-only, single-dataset private mTLS source. No remote path
++ * parameters, generic RPC, implicit activation, or workload mutation. Only
++ * a locally approved source/spool/offer and current target may participate.
++ * The coordinator holds the source quiescence and durable operation guard.
++ */
++export async function startReplicaDatasetListener(options: OperationalStatusContext & {
++  endpoint: PrivateEndpoint; root: Root; spool: Root; offer: DatasetOffer;
++  budget: ReplicationBudget; signal: AbortSignal;
++}) {
++  const endpoint = assertLocalPrivateEndpoint(options.endpoint);
++  const offer = validateDatasetOffer(options.offer);
++  const initial = await readOperationalContext(options);
++  const intended = checkScope(initial, offer, true);
++  options.signal.throwIfAborted();
++  const sockets = new Set<Duplex>();
++  const controller = new AbortController();
++  const signal = AbortSignal.any([options.signal, controller.signal, AbortSignal.timeout(MAX_MS)]);
++  let active: Promise<void> | undefined;
++  let closing: Promise<void> | undefined;
++  const server = createServer({
++    ...peerServerOptions(options.local, [intended]), maxHeaderSize: 4096,
++    handshakeTimeout: 5000, headersTimeout: 5000, requestTimeout: IDLE_MS,
++    connectionsCheckingInterval: 1000, keepAliveTimeout: 1000,
++  }, (req, res) => {
++    if (req.method !== "GET" || req.url !== offerPath(offer) ||
++        req.headers["content-length"] !== undefined || req.headers["transfer-encoding"] !== undefined) {
++      denied(res, 404); return;
++    }
++    if (active || signal.aborted) { denied(res, 429); return; }
++    const operation = serveDataset(req, res, options, offer, initial, signal);
++    active = operation;
++    void operation.then(() => { if (active === operation) active = undefined; }, () => { if (active === operation) active = undefined; res.destroy(); });
++  });
++  server.maxConnections = 4;
++  server.maxHeadersCount = 12;
++  server.maxRequestsPerSocket = 1;
++  server.setTimeout(IDLE_MS, socket => socket.destroy());
++  server.on("connection", socket => { sockets.add(socket); socket.once("close", () => sockets.delete(socket)); });
++  server.on("clientError", (_error, socket) => socket.destroy());
++  server.on("checkContinue", (_req, res) => denied(res, 417));
++  server.on("upgrade", (_req, socket) => socket.destroy());
++  server.on("connect", (_req, socket) => socket.destroy());
++
++  function close(): Promise<void> {
++    if (!closing) {
++      signal.removeEventListener("abort", abort);
++      controller.abort();
++      closing = (async () => {
++        await new Promise<void>(resolve => {
++          server.close(() => resolve());
++          for (const socket of sockets) socket.destroy();
++        });
++        await active;
++      })();
++    }
++    return closing;
++  }
++  const abort = () => { void close(); };
++  try {
++    await new Promise<void>((resolve, rejectListen) => {
++      const failed = () => rejectListen(new ClusterStateError("conflict"));
++      server.once("error", failed);
++      server.listen(endpoint.port, endpoint.host, () => { server.removeListener("error", failed); resolve(); });
++    });
++    server.on("error", abort);
++    signal.addEventListener("abort", abort, { once: true });
++    if (signal.aborted) { await close(); reject(); }
++    return { close };
++  } catch {
++    await close();
++    reject();
++  }
++}
++
++async function serveDataset(req: IncomingMessage, res: ServerResponse,
++  options: OperationalStatusContext & { root: Root; spool: Root; budget: ReplicationBudget },
++  offer: DatasetOffer, initial: Context, parent: AbortSignal): Promise<void> {
++  const stopped = new AbortController();
++  const signal = AbortSignal.any([parent, stopped.signal]);
++  const stop = () => stopped.abort();
++  const destroy = () => res.destroy();
++  res.once("close", stop);
++  res.once("error", stop);
++  parent.addEventListener("abort", destroy, { once: true });
++  const check = async () => {
++    signal.throwIfAborted();
++    const fresh = await reauthorize(options, offer, initial, true);
++    if (authenticatedPeer(req.socket as TLSSocket, fresh.trust).nodeId !== offer.scope.targetNodeId) reject();
++  };
++  try {
++    await check();
++    res.writeHead(200, { "Content-Type": CONTENT_TYPE, "Cache-Control": "no-store", Connection: "close" });
++    await options.budget.run(signal, check, gate => sendDataset({
++      root: options.root, spool: options.spool, offer, gate, signal,
++      write: (bytes, s) => new Promise<void>((resolve, rejectWrite) => {
++        if (s.aborted || res.destroyed) { rejectWrite(new ClusterStateError("conflict")); return; }
++        res.write(bytes, error => error ? rejectWrite(error) : resolve());
++      }),
++    }));
++    await check();
++    res.end();
++  } catch { denied(res); }
++  finally { parent.removeEventListener("abort", destroy); }
++}
++
++/** Receive a specific locally admitted dataset over pinned mTLS. Signed receipt
++ * must be checked before opening the connection; all manifests must still be
++ * assembled into its exact checkpoint set and the DB independently verified.
++ * Never takes a peer DSN, peer path or direct production target.
++ */
++export async function fetchReplicaDataset(options: OperationalStatusContext & {
++  endpoint: PrivateEndpoint; directory: Root; offer: DatasetOffer; budget: ReplicationBudget;
++  receipt: CheckpointReceipt; expected: Parameters<typeof verifyCheckpointReceipt>[2];
++  checkCapacity: (signal: AbortSignal) => Promise<void>; signal: AbortSignal;
++}) {
++  const offer = validateDatasetOffer(options.offer);
++  const { set } = await verifyCheckpointReceipt(options, options.receipt, options.expected);
++  const { datasetId: _datasetId, ...scope } = offer.scope;
++  if (JSON.stringify(scope) !== JSON.stringify(set.scope) || offer.summary.entries > set.entries ||
++      offer.summary.files > set.files || offer.summary.bytes > set.bytes || offer.summary.largestFile > set.largestFile) reject();
++  const endpoint = parsePrivateEndpoint(options.endpoint);
++  const initial = await readOperationalContext(options);
++  const primary = checkScope(initial, offer, false);
++  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(MAX_MS)]);
++  signal.throwIfAborted();
++  const agent = new Agent({ keepAlive: false, maxSockets: 1 });
++  let response: IncomingMessage | undefined;
++  try {
++    response = await new Promise<IncomingMessage>((resolve, rejectRequest) => {
++      const req = request({
++        ...peerClientOptions(options.local, primary), host: endpoint.host, port: endpoint.port,
++        method: "GET", path: offerPath(offer), agent, signal, maxHeaderSize: 4096,
++        headers: { Connection: "close" },
++      }, res => { res.on("error", () => undefined); resolve(res); });
++      req.once("error", rejectRequest);
++      req.setTimeout(IDLE_MS, () => req.destroy(new ClusterStateError("conflict")));
++      req.end();
++    });
++    if (response.statusCode !== 200 || response.headers["content-type"] !== CONTENT_TYPE ||
++        response.headers["content-encoding"] !== undefined) reject();
++    const stream = response;
++    const result = await options.budget.run(signal, async s => {
++      await reauthorize(options, offer, initial, false);
++      await options.checkCapacity(s);
++    }, gate => receiveDataset({ stream, directory: options.directory, offer, gate, signal }));
++    await reauthorize(options, offer, initial, false);
++    signal.throwIfAborted();
++    return result;
++  } catch { reject(); }
++  finally { response?.destroy(); agent.destroy(); }
++}
+diff --git a/lib/server/modules/ha/secret-envelope.ts b/lib/server/modules/ha/secret-envelope.ts
+new file mode 100644
+index 0000000..f7129e5
+--- /dev/null
++++ b/lib/server/modules/ha/secret-envelope.ts
+@@ -0,0 +1,165 @@
++import "server-only";
++
++import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync,
++  hkdfSync, randomBytes, sign, verify, X509Certificate, type KeyObject } from "node:crypto";
++import { z } from "zod";
++import { checkpointScopeSchema, type CheckpointScope } from "./replica-manifest";
++import { readOperationalContext, type OperationalStatusContext } from "./operational-status";
++import { ClusterStateError } from "./state";
++
++const MAX_SECRET_BYTES = 64 * 1024;
++const OFFER_MS = 5 * 60_000;
++const publicKeySchema = z.string().regex(/^[A-Za-z0-9_-]{59}$/);
++const digest = z.string().regex(/^[a-f0-9]{64}$/);
++const signatureSchema = z.string().regex(/^[A-Za-z0-9_-]{86}$/);
++const offerSchema = z.strictObject({
++  scope: checkpointScopeSchema, publicKey: publicKeySchema,
++  issuedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
++  expiresAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
++  signature: signatureSchema,
++});
++const headerSchema = z.strictObject({ recipientOfferDigest: digest, sourcePublicKey: publicKeySchema });
++const envelopeSchema = z.strictObject({
++  nonce: z.string().regex(/^[A-Za-z0-9_-]{16}$/),
++  ciphertext: z.string().regex(/^[A-Za-z0-9_-]+$/).max(Math.ceil(MAX_SECRET_BYTES / 3) * 4),
++  tag: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
++});
++export type RecipientKeyOffer = z.infer<typeof offerSchema>;
++export type SecretTransferHeader = z.infer<typeof headerSchema>;
++export type SecretEnvelope = z.infer<typeof envelopeSchema>;
++type RecipientSession = { offer: RecipientKeyOffer; privateKey: KeyObject };
++
++function invalid(): never { throw new ClusterStateError("conflict"); }
++function parse<T>(schema: z.ZodType<T>, value: unknown): T {
++  const result = schema.safeParse(value);
++  if (!result.success) invalid();
++  return result.data;
++}
++function publicBytes(key: KeyObject) {
++  return key.export({ type: "spki", format: "der" }).toString("base64url");
++}
++function publicKey(encoded: string) {
++  const der = Buffer.from(encoded, "base64url");
++  if (der.length !== 44 || der.toString("base64url") !== encoded) invalid();
++  const key = createPublicKey({ key: der, type: "spki", format: "der" });
++  if (key.asymmetricKeyType !== "x25519" || publicBytes(key) !== encoded) invalid();
++  return key;
++}
++function payload(offer: Omit<RecipientKeyOffer, "signature">) {
++  return Buffer.from(JSON.stringify(["homeio-ha-db-recipient-v1", offer.scope,
++    offer.publicKey, offer.issuedAt, offer.expiresAt]));
++}
++function offerDigest(offer: RecipientKeyOffer) {
++  return createHash("sha256").update(payload(offer)).update(offer.signature).digest("hex");
++}
++async function peerFor(context: OperationalStatusContext, scope: CheckpointScope, source: boolean) {
++  const { state, trust } = await readOperationalContext(context);
++  const local = source ? scope.sourceNodeId : scope.targetNodeId;
++  const remote = source ? scope.targetNodeId : scope.sourceNodeId;
++  if (state.role !== (source ? "primary" : "standby") || state.operation || state.nodeId !== local ||
++      state.membership.clusterId !== scope.clusterId || state.membership.generation !== scope.generation ||
++      state.membership.primaryNodeId !== scope.sourceNodeId || !state.membership.members.includes(remote)) invalid();
++  const peers = trust.filter(peer => peer.nodeId === remote);
++  if (peers.length !== 1) invalid();
++  return peers[0];
++}
++
++/** Standby creates a checkpoint-specific ephemeral X25519 key offer signed
++ * by its existing Ed25519 node identity. Private key is never serialized here.
++ * A coordinator must hold/persist it securely for the pending checkpoint;
++ * losing it requires a fresh checkpoint, never a plaintext fallback.
++ */
++export async function createRecipientKeyOffer(context: OperationalStatusContext, scopeInput: CheckpointScope): Promise<RecipientSession> {
++  const scope = parse(checkpointScopeSchema, scopeInput);
++  await peerFor(context, scope, false);
++  const keys = generateKeyPairSync("x25519");
++  const now = Date.now();
++  const body = { scope, publicKey: publicBytes(keys.publicKey), issuedAt: now, expiresAt: now + OFFER_MS };
++  const offer = parse(offerSchema, { ...body, signature: sign(null, payload(body), context.local.privateKey).toString("base64url") });
++  return { offer, privateKey: keys.privateKey };
++}
++
++function derive(privateKey: KeyObject, remote: KeyObject, header: SecretTransferHeader, offer: RecipientKeyOffer) {
++  const shared = diffieHellman({ privateKey, publicKey: remote });
++  try {
++    const salt = createHash("sha256").update(JSON.stringify(["homeio-ha-db-seal-v1", offer.scope, header])).digest();
++    return Buffer.from(hkdfSync("sha256", shared, salt, "homeio database portable secret v1", 32));
++  } finally { shared.fill(0); }
++}
++function aad(header: SecretTransferHeader, label: string) {
++  if (!/^[a-zA-Z0-9:._-]{1,256}$/.test(label)) invalid();
++  return Buffer.from(JSON.stringify(["homeio-ha-db-field-v1", header, label]));
++}
++function exactDecode(value: string, expected?: number) {
++  const data = Buffer.from(value, "base64url");
++  if ((expected !== undefined && data.length !== expected) || data.toString("base64url") !== value) invalid();
++  return data;
++}
++
++/** Source accepts only a fresh target-signed key offer from current durable
++ * membership. Ciphertexts bind the exact scope, recipient, sender ephemeral
++ * key and per-record label. Only target can open them; no host key copy.
++ */
++export async function createSecretSealer(context: OperationalStatusContext, offerInput: unknown, expected: CheckpointScope) {
++  try {
++    const offer = parse(offerSchema, offerInput);
++    if (JSON.stringify(offer.scope) !== JSON.stringify(parse(checkpointScopeSchema, expected))) invalid();
++    const peer = await peerFor(context, offer.scope, true);
++    const now = Date.now();
++    if (offer.issuedAt > now + 30_000 || offer.expiresAt <= now || offer.expiresAt <= offer.issuedAt ||
++        offer.expiresAt - offer.issuedAt > OFFER_MS ||
++        !verify(null, payload(offer), new X509Certificate(peer.certificate).publicKey, exactDecode(offer.signature, 64))) invalid();
++    const keys = generateKeyPairSync("x25519");
++    const header = parse(headerSchema, { recipientOfferDigest: offerDigest(offer), sourcePublicKey: publicBytes(keys.publicKey) });
++    const key = derive(keys.privateKey, publicKey(offer.publicKey), header, offer);
++    let destroyed = false;
++    return {
++      header,
++      seal(label: string, plaintext: string): SecretEnvelope {
++        if (destroyed || typeof plaintext !== "string" || !plaintext.length || Buffer.byteLength(plaintext) > MAX_SECRET_BYTES) invalid();
++        const nonce = randomBytes(12);
++        const cipher = createCipheriv("aes-256-gcm", key, nonce);
++        cipher.setAAD(aad(header, label));
++        const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
++        return { nonce: nonce.toString("base64url"), ciphertext: ciphertext.toString("base64url"), tag: cipher.getAuthTag().toString("base64url") };
++      },
++      destroy() { destroyed = true; key.fill(0); },
++    };
++  } catch { return invalid(); }
++}
++
++/** Target opens only a locally retained offer/key and a transfer header from
++ * the fully verified source checkpoint. Authentication of the source header
++ * is the signed checkpoint/manifest's responsibility. Does not grant restore
++ * or activation permission. Expired offers may decrypt existing checkpoints
++ * because they were admitted before capture; no new source offer is accepted.
++ */
++export async function createSecretOpener(context: OperationalStatusContext, session: RecipientSession, headerInput: unknown) {
++  try {
++    const offer = parse(offerSchema, session.offer);
++    await peerFor(context, offer.scope, false);
++    const header = parse(headerSchema, headerInput);
++    if (header.recipientOfferDigest !== offerDigest(offer) ||
++        publicBytes(createPublicKey(session.privateKey)) !== offer.publicKey ||
++        !verify(null, payload(offer), new X509Certificate(context.local.certificate).publicKey, exactDecode(offer.signature, 64))) invalid();
++    const key = derive(session.privateKey, publicKey(header.sourcePublicKey), header, offer);
++    let destroyed = false;
++    return {
++      open(label: string, input: unknown): string {
++        try {
++          if (destroyed) invalid();
++          const envelope = parse(envelopeSchema, input);
++          const data = exactDecode(envelope.ciphertext);
++          if (!data.length || data.length > MAX_SECRET_BYTES) invalid();
++          const decipher = createDecipheriv("aes-256-gcm", key, exactDecode(envelope.nonce, 12));
++          decipher.setAAD(aad(header, label));
++          decipher.setAuthTag(exactDecode(envelope.tag, 16));
++          const plain = Buffer.concat([decipher.update(data), decipher.final()]);
++          try { return new TextDecoder("utf-8", { fatal: true }).decode(plain); }
++          finally { plain.fill(0); }
++        } catch { return invalid(); }
++      },
++      destroy() { destroyed = true; key.fill(0); },
++    };
++  } catch { return invalid(); }
++}
+diff --git a/lib/server/modules/ha/source-file.ts b/lib/server/modules/ha/source-file.ts
+index 5e26594..4c1b937 100644
+--- a/lib/server/modules/ha/source-file.ts
++++ b/lib/server/modules/ha/source-file.ts
+@@ -68,36 +68,38 @@ function sameFile(before: BigIntStats, after: BigIntStats, entry: FileEntry) {
+   }
+ }
+ 
+-/** Stage a locally inventoried object from a quiesced, approved dataset.
+- * The manifest entry and descriptor must come from the same local validated
+- * manifest callback, not a peer-controlled pathname. Staging is private and
+- * incomplete until the whole dataset/checkpoint is independently verified.
+- */
+-export async function stageSourceFile(options: {
+-  root: Root; entry: FileEntry; expected: ReplicaFileDescriptor; directory: string;
+-  gate: ChunkGate; signal: AbortSignal;
+-}) {
+-  const { root, entry, expected, directory, gate, signal } = options;
++type SourceReader = (offset: number, length: number, signal: AbortSignal) => Promise<Buffer>;
++
++/** Call only with a locally inventoried regular file on a quiesced, approved
++ * source root. Hold an inert/no-follow descriptor, verify metadata before and
++ * after reads, and recheck path identity before returning success. */
++export async function withSourceFile<T>(options: {
++  root: Root; entry: FileEntry; expected: ReplicaFileDescriptor; signal: AbortSignal;
++}, consume: (read: SourceReader) => Promise<T>): Promise<T> {
++  const { root, entry, expected, signal } = options;
+   signal.throwIfAborted();
+   if (entry.bytes !== expected.bytes || entry.sha256 !== expected.sha256) throw new ClusterStateError("invalid");
+   const file = await openSource(root, entry);
+   try {
+     const before = await file.stat({ bigint: true });
+     assertMetadata(before, entry);
+-    const result = await stageVerifiedFile({ directory, expected, gate, signal,
+-      readChunk: async (offset, length, chunkSignal) => {
+-        if (length > HA_CHUNK_BYTES || offset < 0 || offset + length > entry.bytes) throw new ClusterStateError("invalid");
+-        const buffer = Buffer.alloc(length);
+-        for (let read = 0; read < length;) {
+-          chunkSignal.throwIfAborted();
+-          const { bytesRead } = await file.read(buffer, read, length - read, offset + read);
+-          if (!bytesRead) throw new ClusterStateError("conflict");
+-          read += bytesRead;
+-        }
+-        sameFile(before, await file.stat({ bigint: true }), entry);
+-        return buffer;
+-      },
++    let offsetRead = 0;
++    const result = await consume(async (offset, length, chunkSignal) => {
++      if (!Number.isSafeInteger(length) || length < 1 || length > HA_CHUNK_BYTES ||
++          offset !== offsetRead || offset + length > entry.bytes) throw new ClusterStateError("invalid");
++      signal.throwIfAborted();
++      const buffer = Buffer.alloc(length);
++      for (let read = 0; read < length;) {
++        chunkSignal.throwIfAborted();
++        const { bytesRead } = await file.read(buffer, read, length - read, offset + read);
++        if (!bytesRead) throw new ClusterStateError("conflict");
++        read += bytesRead;
++      }
++      sameFile(before, await file.stat({ bigint: true }), entry);
++      offsetRead += length;
++      return buffer;
+     });
++    if (offsetRead !== entry.bytes) throw new ClusterStateError("conflict");
+     sameFile(before, await file.stat({ bigint: true }), entry);
+     const atPath = await openSource(root, entry);
+     try { sameFile(before, await atPath.stat({ bigint: true }), entry); }
+@@ -107,3 +109,15 @@ export async function stageSourceFile(options: {
+     return result;
+   } finally { await file.close(); }
+ }
++
++/** Stage a locally inventoried object. Never activate a workload or grant
++ * ownership based on a successful object-level transfer. */
++export async function stageSourceFile(options: {
++  root: Root; entry: FileEntry; expected: ReplicaFileDescriptor; directory: string;
++  gate: ChunkGate; signal: AbortSignal;
++}) {
++  return withSourceFile(options, readChunk => stageVerifiedFile({
++    directory: options.directory, expected: options.expected, gate: options.gate,
++    signal: options.signal, readChunk,
++  }));
++}
+diff --git a/lib/server/modules/ha/user-data-adapter.ts b/lib/server/modules/ha/user-data-adapter.ts
+new file mode 100644
+index 0000000..064638e
+--- /dev/null
++++ b/lib/server/modules/ha/user-data-adapter.ts
+@@ -0,0 +1,153 @@
++import "server-only";
++
++import { createHash } from "node:crypto";
++import type { PoolClient, QueryResult } from "pg";
++import { z } from "zod";
++import { decryptSecret, encryptSecret } from "@/lib/server/modules/auth/totp-crypto";
++import type { createSecretSealer, createSecretOpener, SecretEnvelope } from "./secret-envelope";
++import { ClusterStateError } from "./state";
++import { assertStagingDatabase, transactionMode } from "./database-stage-guard";
++export { stagingDatabaseName } from "./database-stage-guard";
++
++const MAX_USERS = 100_000;
++const PAGE = 64;
++const date = z.string().max(64).refine(value => Number.isFinite(Date.parse(value)));
++const nullableSecret = z.string().min(1).max(32 * 1024).nullable();
++const userSchema = z.strictObject({
++  id: z.string().min(1).max(256), username: z.string().min(1).max(1024),
++  password_hash: z.string().min(1).max(4096), created_at: date,
++  totp_secret: nullableSecret, totp_enabled: z.boolean(), totp_backup_codes: nullableSecret,
++  totp_enrolled_at: date.nullable(), tour_seen_at: date.nullable(), password_changed_at: date.nullable(),
++});
++const idSchema = z.string().min(1).max(256);
++type User = z.infer<typeof userSchema>;
++type Sealer = Pick<Awaited<ReturnType<typeof createSecretSealer>>, "seal">;
++type Opener = Pick<Awaited<ReturnType<typeof createSecretOpener>>, "open">;
++export type PortableUser = { id: string; envelope: SecretEnvelope };
++export type UserSnapshot = { rows: number; digest: string };
++type Client = Pick<PoolClient, "query">;
++
++function conflict(): never { throw new ClusterStateError("conflict"); }
++function label(id: string) { return "users:" + createHash("sha256").update(id).digest("hex"); }
++function ordered(previous: string | null, next: string) {
++  if (previous !== null && Buffer.compare(Buffer.from(previous), Buffer.from(next)) >= 0) conflict();
++}
++function shape(row: User) {
++  // A partially completed TOTP enrollment needs explicit completion or
++  // cancellation before taking a consistent account snapshot.
++  if (row.totp_enabled ? !row.totp_secret : Boolean(row.totp_secret || row.totp_backup_codes || row.totp_enrolled_at)) conflict();
++}
++function validatePlain(row: User) {
++  shape(row);
++  if (row.totp_secret && !/^[A-Z2-7]{16,128}$/.test(row.totp_secret)) conflict();
++  if (row.totp_backup_codes) {
++    const parsed: unknown = JSON.parse(row.totp_backup_codes);
++    if (!Array.isArray(parsed) || parsed.length > 100 ||
++        parsed.some(value => typeof value !== "string" || !value.length || value.length > 512)) conflict();
++  }
++}
++
++/** Rewrap the entire account row; source TOTP/session encryption keys never
++ * leave the source. Password hashes and user IDs survive, sessions do not
++ * participate. No plaintext account/secret record is written to a spool.
++ */
++export function sealPortableUser(input: unknown, sealer: Sealer): PortableUser {
++  try {
++    const row = userSchema.parse(input);
++    shape(row);
++    const plain = {
++      ...row,
++      totp_secret: row.totp_secret ? decryptSecret(row.totp_secret) : null,
++      totp_backup_codes: row.totp_backup_codes ? decryptSecret(row.totp_backup_codes) : null,
++    };
++    validatePlain(plain);
++    return { id: row.id, envelope: sealer.seal(label(row.id), JSON.stringify(plain)) };
++  } catch { return conflict(); }
++}
++
++export function openPortableUser(record: PortableUser, opener: Opener): User {
++  try {
++    const id = idSchema.parse(record.id);
++    const row = userSchema.parse(JSON.parse(opener.open(label(id), record.envelope)));
++    if (row.id !== id) conflict();
++    validatePlain(row);
++    return { ...row, totp_secret: row.totp_secret ? encryptSecret(row.totp_secret) : null,
++      totp_backup_codes: row.totp_backup_codes ? encryptSecret(row.totp_backup_codes) : null };
++  } catch { return conflict(); }
++}
++
++function digestStart() { return createHash("sha256").update("homeio-ha-users-v1\n"); }
++function recordBytes(record: PortableUser) { return JSON.stringify([record.id, record.envelope]) + "\n"; }
++
++/** Export bounded batches under the caller's already-open consistent DB
++ * snapshot. All future database table adapters must use this SAME transaction.
++ * The caller owns source quiescence, capture key/header persistence and spool.
++ */
++export async function exportPortableUsers(client: Client, sealer: Sealer, signal: AbortSignal,
++  emit: (record: PortableUser) => Promise<void>): Promise<UserSnapshot> {
++  try {
++    await transactionMode(client, true);
++    const hash = digestStart();
++    let rows = 0, previous: string | null = null;
++    for (;;) {
++      signal.throwIfAborted();
++      const page: QueryResult<{ id: string; row: unknown }> = await client.query<{ id: string; row: unknown }>(`
++        SELECT id, CASE WHEN octet_length(to_jsonb(u)::text) <= 65536 THEN to_jsonb(u) END AS row
++        FROM public.users u WHERE ($1::text IS NULL OR id COLLATE "C" > $1 COLLATE "C")
++        ORDER BY id COLLATE "C" LIMIT ${PAGE}`, [previous]);
++      if (!page.rows.length) break;
++      for (const item of page.rows) {
++        signal.throwIfAborted();
++        const row = sealPortableUser(item.row, sealer);
++        if (row.id !== item.id || ++rows > MAX_USERS) conflict();
++        ordered(previous, row.id);
++        hash.update(recordBytes(row));
++        await emit(row);
++        previous = row.id;
++      }
++      if (page.rows.length < PAGE) break;
++    }
++    return { rows, digest: hash.digest("hex") };
++  } catch { return conflict(); }
++}
++
++/** Insert only into an independently provisioned EMPTY staging database,
++ * with checkpoint-specific name and locally persisted marker. No production
++ * truncate/update/delete, no commits or activation. On failure roll back the
++ * entire staging transaction; caller must discard the connection if rollback
++ * itself fails. All fields are fixed SQL parameters.
++ */
++export async function restorePortableUsers(options: {
++  client: Client; checkpointId: string; localNonce: string; opener: Opener;
++  records: AsyncIterable<PortableUser>; expected: UserSnapshot; signal: AbortSignal;
++}) {
++  const { client, checkpointId, localNonce, opener, records, expected, signal } = options;
++  try {
++    if (!Number.isSafeInteger(expected.rows) || expected.rows < 0 || expected.rows > MAX_USERS ||
++        !/^[a-f0-9]{64}$/.test(expected.digest)) conflict();
++    await assertStagingDatabase(client, checkpointId, localNonce);
++    if ((await client.query("SELECT 1 FROM public.users LIMIT 1")).rows.length) conflict();
++    const hash = digestStart();
++    let rows = 0, previous: string | null = null;
++    for await (const record of records) {
++      signal.throwIfAborted();
++      const user = openPortableUser(record, opener);
++      ordered(previous, user.id);
++      if (++rows > expected.rows) conflict();
++      hash.update(recordBytes(record));
++      await client.query(`
++        INSERT INTO public.users (id, username, password_hash, created_at, totp_secret, totp_enabled,
++          totp_backup_codes, totp_enrolled_at, tour_seen_at, password_changed_at)
++        SELECT id, username, password_hash, created_at, totp_secret, totp_enabled,
++          totp_backup_codes, totp_enrolled_at, tour_seen_at, password_changed_at
++        FROM jsonb_populate_record(NULL::public.users, $1::jsonb)`, [JSON.stringify(user)]);
++      previous = user.id;
++    }
++    signal.throwIfAborted();
++    if (rows !== expected.rows || hash.digest("hex") !== expected.digest) conflict();
++    return { rows, digest: expected.digest };
++  } catch {
++    await client.query("ROLLBACK").catch(() => undefined);
++    return conflict();
++  }
++}
+diff --git a/lib/server/modules/ha/verified-file.ts b/lib/server/modules/ha/verified-file.ts
+index 2ed3420..57d035e 100644
+--- a/lib/server/modules/ha/verified-file.ts
++++ b/lib/server/modules/ha/verified-file.ts
+@@ -2,7 +2,7 @@ import "server-only";
+ 
+ import { createHash, randomUUID } from "node:crypto";
+ import { constants } from "node:fs";
+-import { link, lstat, open, unlink, type FileHandle } from "node:fs/promises";
++import { link, lstat, open, readFile, unlink, type FileHandle } from "node:fs/promises";
+ import { z } from "zod";
+ import { openManagedDirectory } from "./storage-measure";
+ import { HA_CHUNK_BYTES, type ChunkGate } from "./resource-budget";
+@@ -32,13 +32,19 @@ function parseDescriptor(value: unknown): ReplicaFileDescriptor {
+   return parsed.data;
+ }
+ 
+-async function privateDirectory(path: string): Promise<FileHandle> {
++type DirectoryIdentity = { inode: string; mountId: string };
++async function privateDirectory(path: string, expected?: DirectoryIdentity): Promise<FileHandle> {
+   const directory = await openManagedDirectory(path);
+   try {
+     const stat = await directory.stat();
+     if ((stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) {
+       throw new ClusterStateError("unsafe-path");
+     }
++    if (expected) {
++      const big = await directory.stat({ bigint: true });
++      const mount = /^mnt_id:\s*(\d+)/m.exec(await readFile(`/proc/self/fdinfo/${directory.fd}`, "utf8"))?.[1];
++      if (big.ino.toString() !== expected.inode || mount !== expected.mountId) throw new ClusterStateError("conflict");
++    }
+     return directory;
+   } catch (error) {
+     await directory.close();
+@@ -68,6 +74,7 @@ function missing(error: unknown) {
+  */
+ export async function stageVerifiedFile(options: {
+   directory: string;
++  directoryIdentity?: DirectoryIdentity;
+   expected: ReplicaFileDescriptor;
+   gate: ChunkGate;
+   readChunk: ReadChunk;
+@@ -75,7 +82,7 @@ export async function stageVerifiedFile(options: {
+ }): Promise<{ id: string; bytes: number; sha256: string }> {
+   const expected = parseDescriptor(options.expected);
+   options.signal.throwIfAborted();
+-  const directory = await privateDirectory(options.directory);
++  const directory = await privateDirectory(options.directory, options.directoryIdentity);
+   const root = `/proc/self/fd/${directory.fd}`;
+   const temporary = `${root}/.ha-${randomUUID()}.part`;
+   const final = `${root}/file-${expected.id}`;
+@@ -133,13 +140,14 @@ export async function stageVerifiedFile(options: {
+  * digest. A stale/corrupt/linked object fails closed for explicit recovery. */
+ export async function verifyStagedFile(options: {
+   directory: string;
++  directoryIdentity?: DirectoryIdentity;
+   expected: ReplicaFileDescriptor;
+   gate: ChunkGate;
+   signal: AbortSignal;
+ }): Promise<ReplicaFileDescriptor> {
+   const expected = parseDescriptor(options.expected);
+   options.signal.throwIfAborted();
+-  const directory = await privateDirectory(options.directory);
++  const directory = await privateDirectory(options.directory, options.directoryIdentity);
+   const location = `/proc/self/fd/${directory.fd}/file-${expected.id}`;
+   let file: FileHandle | undefined;
+   try {
