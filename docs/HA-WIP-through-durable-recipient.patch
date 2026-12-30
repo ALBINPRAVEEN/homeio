@@ -1,0 +1,1277 @@
+diff --git a/docs/HA-PROGRESS.md b/docs/HA-PROGRESS.md
+index 6c493ec..bbcbcf8 100644
+--- a/docs/HA-PROGRESS.md
++++ b/docs/HA-PROGRESS.md
+@@ -194,3 +194,28 @@ Repository instructions read (AGENTS.md, doc/contributing.md, doc/conventions.md
+ ## Phase 7e — Cloudflare intent and shared settings staging
+ - Reusable DB staging guard checks exact generated checkpoint DB name, local marker/nonce and repeatable-read transaction. Read only selected shared appearance, quiet hours, DND and Cloudflare settings from the same source snapshot as accounts. Validate complete credential triples; decrypt source credentials and seal to the recipient, reencrypt using its own Files credentials key. Target updates only the explicitly selected columns of a caller-seeded singleton in isolated staging and forces the tunnel disabled; returns nonsecret desired enable/domain for separately fenced activation. No Cloudflare API, tunnel or production workload operations.
+ - Real PostgreSQL 16.16 with actual migrations: 6/6 account/catalog/combined ingress tests passed, including 66 accounts, node-local storage/Tailscale/telemetry preservation, separate destination settings key, source partial/unreadable ciphertext rejection, wrong digest/marker, and tampered ingress rollback of staged accounts and settings. Targeted ESLint and full typecheck passed. Remaining mixed settings fields and other data-policy adapters are not replicated yet. No key/session copying, no deployment.
++
++## Phase 7f — eleven explicitly reviewed portable tables
++- Fixed shared-table allowlist, bounded PostgreSQL cursor under the common source transaction, sealed per-record content with exact ordered keys, row/column and digest checks. Raw JSON text preserves PostgreSQL arbitrary-precision JSON numeric values. Restore only to empty tables in the marked staging DB with fixed SQL parameters and normal FK constraints; rollback on failure.
++- Actual PostgreSQL 16.16 integration exported/restored desktop links, file-history settings, photo albums/people and album membership alongside users/ingress. Precision 9007199254740993 preserved. Photo row was an explicit test fixture; actual photo/path/embedding adapters still required. 6/6 real PG tests, targeted lint and typecheck passed.
++- Six additional allowlisted adapters: custom store apps, container customizations, notifications, MCP credentials, scheduled tasks, and app health. Scheduled jobs and autoheal are staged inactive, with desired state retained in sealed records; runtime history and counters are reset. Real PostgreSQL combined integration, lint and typecheck passed. No promotion or workload start is wired yet.
++
++## Phase 7g — Files credentials and records
++- Google Drive credential triples are decrypted only in the source process, sealed in transit/checkpoint and reencrypted with the standby's local key. Optional refresh tokens remain absent; partial groups and wrong keys fail closed. Portable record key digests replace plaintext primary keys, particularly public bearer link tokens. Files favorites, public link and trash metadata preserve canonical virtual paths; physical target layout and path compatibility must still be checked by the complete coordinator before activation.
++- Actual PostgreSQL integration passed 6/6, including correct destination key, absent refresh, partial credentials, path traversal rejection, key-digest tampering rolling back the whole staging transaction, public token secrecy, and restored metadata. Targeted lint/typecheck passed.
++
++## Phase 7h — shares, version history, and photo catalogue
++- Six further table adapters handle local and network share definitions, file version history, photos, embeddings and faces. Network passwords use destination-key rewrapping, virtual paths are validated, large version rows are bounded to 256 KiB with authenticated 64 KiB UTF-8 chunks and smaller SQL cursor batches; history payload/digest and storage size are validated. Photo restoration fails without an explicit destination photo/thumbnail and model compatibility verifier; the native coordinator must implement this verifier. No share mounts or model workers are started.
++- Real PostgreSQL combined test passed 6/6 after lint refactoring, including multiple authenticated chunks in a 128 KiB text version, actual photo foreign keys, target share password re-encryption, and rejection/rollback when no photo verifier is supplied. Test photo/model compatibility callback is a fixture, not a real model or filesystem check. Targeted ESLint/typecheck passed.
++
++## Phase 7i — app stacks and remaining mixed settings
++- Every classified nonlocal/nonderived table now has an explicit staged adapter. App stacks reject transitional operations and require trusted compatibility proof for preserved compose/data paths, ports and service URL; no blind bind-mount rewriting or start. App env remains sealed until staging. All remaining settings have explicit selection and strict source credential decryption; Google OAuth credentials reencrypted locally, runtime integrations (SMTP/push/webhooks/offsite, domains/relay, photo workers, app updates, MCP) disabled during staging and retained as sealed desired state. Local Tailscale/VPN/identity/storage/telemetry/onboarding unchanged. Applying the desired state still requires a fenced activation transaction.
++- Real PG 6/6, lint/typecheck passed, including all twenty-two table adapters, account/ingress/remaining settings, app environment, target Google key and rollback on tampered integration secret. Stack and photo compatibility proofs in this test are explicitly fixtures, not native workload/physical data verification. Full transactional coordinator and native fencing/activation pending.
++
++## Phase 7j — consistent encrypted database bundle
++- Capture all classified portable records in one repeatable-read read-only PostgreSQL snapshot, including an in-transaction catalog fingerprint, scope/recipient header, per-table digests and sealed integration intent. A private 0700 local spool, 0600 exclusive files, bounded line/row/budget limits, complete ordered adapter inventory and durable manifest-last write avoid memory growth and partial checkpoint admission. Source failure/abort requires incomplete spool cleanup. Staging requires exact scope/header/manifest digest, catalog match, correct marker, exact file inventory, empty local/derived tables, and caller-supplied true photo/stack compatibility proof. All writes occur in one stage transaction; no activation or live DB swap.
++- Real PG 6/6 tests passed including full 24-adapter capture/restore from actual encrypted spool files, 66 users, forced insufficient spool budget with no final manifest, wrong manifest digest rejection, late corruption after earlier tables restored rolling back all inserts, and clean retry. Targeted ESLint/typecheck passed. Full precommit/build for 7i in progress; this 7j draft has not yet run full suite. Whole checkpoint transfer, durable recipient private key and runtime fencing still require integration.
++
++## Phase 7k — durable recipient key
++- Persist one checkpoint-specific X25519 private key under an excluded private local directory, AES-GCM wrapped with HKDF from the local Ed25519 identity and offer digest, 0600 durable local record. Repeated offer requests reuse the same authenticated key; expired offers not reissued. Reopen after restart checks current membership/trust, exact scope/signature, identity-wrapping authentication and public-key equality. Missing/corrupt record fails closed without regeneration of the same checkpoint key. Retention/cleanup and authenticated network exchange still need native coordinator wiring.
++- Actual focused tests 7/7, targeted ESLint/typecheck passed; key reopening, corruption and missing-key refusal proven. All prior real database bundle/rollback tests remain green.
+diff --git a/lib/server/modules/ha/__tests__/user-data-adapter.test.ts b/lib/server/modules/ha/__tests__/user-data-adapter.test.ts
+index 62bc915..79ade1f 100644
+--- a/lib/server/modules/ha/__tests__/user-data-adapter.test.ts
++++ b/lib/server/modules/ha/__tests__/user-data-adapter.test.ts
+@@ -1,5 +1,5 @@
+ import { randomUUID, randomBytes } from "node:crypto";
+-import { mkdtemp, rm } from "node:fs/promises";
++import { mkdtemp, rm, mkdir, readFile, writeFile, appendFile } from "node:fs/promises";
+ import { join } from "node:path";
+ import { tmpdir } from "node:os";
+ import { Pool } from "pg";
+@@ -11,9 +11,13 @@ import { markerForState } from "../enrollment-marker";
+ import { parseClusterState } from "../state";
+ import { type OperationalStatusContext } from "../operational-status";
+ import type { CheckpointScope } from "../replica-manifest";
+-import { createRecipientKeyOffer, createSecretSealer, createSecretOpener, type SecretEnvelope } from "../secret-envelope";
++import { createRecipientKeyOffer, createSecretSealer, createSecretOpener, durableRecipientOffer, durableRecipientOpener, type SecretEnvelope } from "../secret-envelope";
+ import { sealPortableUser, openPortableUser, exportPortableUsers, restorePortableUsers, stagingDatabaseName, type PortableUser } from "../user-data-adapter";
+ 
++import { exportPortableTable, restorePortableTable, type PortableTableRow, type TableSnapshot, type PhotoCompatibilityCheck, type StackCompatibilityCheck, type PortableTable } from "../portable-table-adapter";
++import { encodeVersion } from "@/lib/server/modules/files/file-history-policy";
++import { captureDatabaseBundle, restoreDatabaseBundle } from "../database-bundle";
++import { exportIntegrationSettings, restoreIntegrationSettings } from "../integration-settings-adapter";
+ import { exportIngressSettings, restoreIngressSettings } from "../ingress-settings-adapter";
+ import { encryptSecret as encryptFileSecret, decryptSecret as decryptFileSecret } from "@/lib/server/modules/files/secrets";
+ 
+@@ -92,6 +96,29 @@ describe("HA portable encrypted accounts", () => {
+     await expect(createSecretSealer(source, session.offer, scope)).rejects.toMatchObject({ code: "conflict" });
+   });
+ 
++  it("retains an identity-wrapped recipient key across restart and refuses corrupt or missing keys", async () => {
++    const keyRoot = join(root, "recipient-keys");
++    await mkdir(keyRoot, { mode: 0o700 });
++    const offer = await durableRecipientOffer(target, keyRoot, scope);
++    expect(await durableRecipientOffer(target, keyRoot, scope)).toEqual(offer);
++    const sealer = await createSecretSealer(source, offer, scope);
++    try {
++      const envelope = sealer.seal("restart-test", "synthetic-checkpoint-secret");
++      const opener = await durableRecipientOpener(target, keyRoot, scope, sealer.header);
++      try { expect(opener.open("restart-test", envelope)).toBe("synthetic-checkpoint-secret"); } finally { opener.destroy(); }
++      const keyPath = join(keyRoot, scope.checkpointId, "recipient-key.json");
++      const record = JSON.parse(await readFile(keyPath, "utf8"));
++      expect(Object.keys(record).sort()).toEqual(["nonce", "offer", "tag", "version", "wrapped"]);
++      // Tampering must not create a replacement key or silently accept it.
++      await writeFile(keyPath, JSON.stringify({ ...record, tag: "A".repeat(22) }));
++      await expect(durableRecipientOpener(target, keyRoot, scope, sealer.header)).rejects.toMatchObject({ code: "conflict" });
++      await expect(durableRecipientOffer(target, keyRoot, scope)).rejects.toMatchObject({ code: "conflict" });
++      await rm(keyPath);
++      await expect(durableRecipientOpener(target, keyRoot, scope, sealer.header)).rejects.toMatchObject({ code: "conflict" });
++      await expect(durableRecipientOffer(target, keyRoot, scope)).rejects.toMatchObject({ code: "conflict" });
++    } finally { sealer.destroy(); }
++  });
++
+   it("fails closed on partially enrolled or unreadable source TOTP data", async () => {
+     const session = await createRecipientKeyOffer(target, scope);
+     const sealer = await createSecretSealer(source, session.offer, scope);
+@@ -136,6 +163,9 @@ describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () =
+       vi.stubEnv("FILES_CREDENTIALS_KEY", sourceFileKey);
+       const tunnel = encryptFileSecret("synthetic-tunnel-token");
+       const api = encryptFileSecret("synthetic-api-token");
++      const access = encryptFileSecret("synthetic-drive-access");
++      const refresh = encryptFileSecret("synthetic-drive-refresh");
++      const shareToken = randomBytes(16).toString("base64url");
+       await from.query(`INSERT INTO public.settings (id) VALUES ('singleton') ON CONFLICT DO NOTHING`);
+       await from.query(`UPDATE public.settings SET appearance_json='{"theme":"dark"}', quiet_hours_json='{"enabled":true}',
+         do_not_disturb=true, cloudflare_tunnel_enabled=true, cloudflare_tunnel_domain='example.invalid',
+@@ -143,6 +173,18 @@ describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () =
+         cloudflare_api_token_ciphertext=$4, cloudflare_api_token_iv=$5, cloudflare_api_token_tag=$6,
+         tailscale_tailnet='source-local.invalid' WHERE id='singleton'`,
+         [tunnel.ciphertext, tunnel.iv, tunnel.tag, api.ciphertext, api.iv, api.tag]);
++      const google = encryptFileSecret("synthetic-google-client-secret");
++      const smtp = JSON.stringify(encryptFileSecret("synthetic-smtp-password"));
++      const hooks = JSON.stringify(encryptFileSecret('[{"url":"https://example.invalid/synthetic-secret-hook"}]'));
++      const offsite = JSON.stringify(encryptFileSecret("synthetic-offsite-password"));
++      const relay = JSON.stringify(encryptFileSecret("synthetic-relay-token"));
++      await from.query(`UPDATE public.settings SET google_client_id='synthetic-client',google_redirect_uri='https://example.invalid/callback',
++        google_client_secret_ciphertext=$1,google_client_secret_iv=$2,google_client_secret_tag=$3,timezone='America/Toronto',
++        smtp_json='{"host":"smtp.example.invalid"}',smtp_password_secret=$4,webhooks_secret=$5,
++        offsite_json='{"enabled":true,"shareId":"network","encrypt":true}',offsite_password_secret=$6,
++        remote_access_json='{"name":"test-relay","apps":["custom"]}',remote_access_token_secret=$7,
++        photos_ml_enabled=true,apps_auto_update=true,mcp_enabled=true,domains_json='[{"domain":"example.invalid"}]' WHERE id='singleton'`,
++        [google.ciphertext, google.iv, google.tag, smtp, hooks, offsite, relay]);
+       await to.query("INSERT INTO public.settings (id) VALUES ('singleton') ON CONFLICT DO NOTHING");
+       await to.query("UPDATE public.settings SET tailscale_tailnet='standby-local.invalid', telemetry_instance_id='target-local', default_storage_root='/standby', cloudflare_tunnel_enabled=true WHERE id='singleton'");
+       await from.query("INSERT INTO public.users (id, username, password_hash, created_at, totp_secret, totp_enabled, totp_backup_codes, totp_enrolled_at, password_changed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+@@ -150,16 +192,78 @@ describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () =
+       // Cross the bounded 64-row page boundary to exercise keyset pagination.
+       await from.query("INSERT INTO public.users(id,username,password_hash) SELECT 'bulk-' || lpad(i::text,3,'0'), 'bulk-' || i::text, 'synthetic-hash' FROM generate_series(1,65) i");
+       await from.query("INSERT INTO public.sessions (id, user_id, expires_at) VALUES ('synthetic-session',$1,now() + interval '1 day')", [original.id]);
++      await from.query("INSERT INTO public.desktop_links(id,name,url) VALUES ('link','Example','https://example.invalid')");
++      await from.query("INSERT INTO public.file_history_preferences(user_id,settings) VALUES ($1, '{\"counter\":9007199254740993}')", [original.id]);
++      await from.query("INSERT INTO public.photos(id,path,size_bytes,mtime,taken_at) VALUES ('photo','Pictures/test.jpg',123,now(),now())");
++      await from.query("INSERT INTO public.photo_albums(id,name,cover_photo_id) VALUES ('album','Test Album','photo')");
++      await from.query("INSERT INTO public.photo_people(id,name,hidden) VALUES ('person','Test Person',true)");
++      await from.query("INSERT INTO public.photo_album_items(album_id,photo_id) VALUES ('album','photo')");
++      await from.query("INSERT INTO public.custom_store_apps(app_id,name,source_type,source_text,compose_content) VALUES ('custom','Test','manual','synthetic','services: {}')");
++      await from.query("INSERT INTO public.container_customizations(container_name,display_name) VALUES ('container','Test Container')");
++      await from.query("INSERT INTO public.notifications(id,title,body) VALUES ('notice','Test','Synthetic history')");
++      await from.query("INSERT INTO public.mcp_keys(id,name,key_hash,key_hint,scope,last_used_at) VALUES ('mcp','Test','synthetic-hash','hint','read',now())");
++      await from.query("INSERT INTO public.scheduled_tasks(id,label,task_type,cron_expression,enabled,last_run_status,next_run_at) VALUES ('task','Test','command','0 3 * * *',true,'success',now())");
++      await from.query("INSERT INTO public.app_health(app_id,restart_policy,state,restart_count,window_started_at) VALUES ('custom','always','healthy',3,now())");
++      await from.query("INSERT INTO public.files_google_drive_tokens(id,email,access_token_ciphertext,access_token_iv,access_token_tag,refresh_token_ciphertext,refresh_token_iv,refresh_token_tag) VALUES ('drive','synthetic@example.invalid',$1,$2,$3,$4,$5,$6)",
++        [access.ciphertext, access.iv, access.tag, refresh.ciphertext, refresh.iv, refresh.tag]);
++      await from.query("INSERT INTO public.files_google_drive_tokens(id,email,access_token_ciphertext,access_token_iv,access_token_tag) VALUES ('drive-no-refresh','second@example.invalid',$1,$2,$3)",
++        [access.ciphertext, access.iv, access.tag]);
++      await from.query("INSERT INTO public.file_share_links(token,path) VALUES ($1,'Documents/file.txt')", [shareToken]);
++      await from.query("INSERT INTO public.files_favorites(user_id,paths) VALUES ($1,'[\"Documents\",\"Pictures\"]')", [original.id]);
++      await from.query("INSERT INTO public.files_trash_entries(id,trash_path,original_path) VALUES ('trash','Trash/file.txt','Documents/file.txt')");
++      await from.query("INSERT INTO public.files_local_shares(id,share_name,source_path,shared_path) VALUES ('local','Documents','Documents','Shared/Documents')");
++      await from.query("INSERT INTO public.files_network_shares(id,host,share,username,mount_path,password_ciphertext,password_iv,password_tag) VALUES ('network','example.invalid','Media','synthetic','Network/example.invalid/Media',$1,$2,$3)", [access.ciphertext, access.iv, access.tag]);
++      // Base64 synthetic random data is valid UTF-8 but incompressible enough to cross multiple envelope boundaries.
++      const version = encodeVersion(Buffer.from(randomBytes(96 * 1024).toString("base64")), "Documents/version.txt");
++      await from.query("INSERT INTO public.file_versions(id,user_id,path,size_bytes,stored_bytes,digest,payload) VALUES ('version',$1,'Documents/version.txt',$2,$3,$4,$5)", [original.id, version.sizeBytes, version.storedBytes, version.digest, version.payload]);
++      await from.query("INSERT INTO public.photo_embeddings(photo_id,clip) VALUES ('photo',ARRAY[0.1,0.2,0.3]::real[])");
++      await from.query("INSERT INTO public.photo_faces(id,photo_id,person_id,x1,y1,x2,y2,score,embedding) VALUES ('face','photo','person',0.1,0.2,0.4,0.5,0.9,ARRAY[0.1,0.2]::real[])");
++      const compatibility = vi.fn<PhotoCompatibilityCheck>(async request => {
++        // Explicit test fixture validates the adapter callback contract, not a real photo model or target filesystem.
++        if (request.kind === "photo") expect(request).toEqual({ kind: "photo", id: "photo", path: "Pictures/test.jpg", thumbnail: false, missing: false });
++        else expect(request.dimensions).toBe(request.vector === "clip" ? 3 : 2);
++      });
++      await from.query("INSERT INTO public.app_stacks(app_id,template_name,stack_name,compose_path,status,web_ui_port,app_data_root,env_json) VALUES ('custom','custom','test','/DATA/stacks/custom/docker-compose.yml','installed',8080,'/DATA/AppData','{\"SYNTHETIC_ENV\":\"synthetic-stack-secret\"}')");
++      const stackCompatibility = vi.fn<StackCompatibilityCheck>(async stack => {
++        expect(stack).toMatchObject({ appId: "custom", composePath: "/DATA/stacks/custom/docker-compose.yml", appDataRoot: "/DATA/AppData", webUiPort: 8080 });
++      });
++      const tables: PortableTable[] = ["desktop_links", "file_history_preferences", "photos", "photo_albums", "photo_people", "photo_album_items", "photo_embeddings", "photo_faces",
++        "custom_store_apps", "container_customizations", "notifications", "mcp_keys", "scheduled_tasks", "app_health", "files_google_drive_tokens", "file_share_links", "files_favorites", "files_trash_entries", "files_local_shares", "files_network_shares", "file_versions", "app_stacks"];
++      const shared = new Map<PortableTable, { records: PortableTableRow[]; snapshot: TableSnapshot }>();
+       const records: PortableUser[] = [];
+       const read = await from.connect();
+       let snapshot;
+       let ingress!: SecretEnvelope;
++      let integrations!: Record<string, SecretEnvelope>;
+       try {
+         await read.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+         snapshot = await exportPortableUsers(read, sealer, signal(), async record => { records.push(record); });
+         ingress = await exportIngressSettings(read, sealer, signal());
++        integrations = await exportIntegrationSettings(read, sealer, signal());
++        for (const table of tables) {
++          const records: PortableTableRow[] = [];
++          const snapshot = await exportPortableTable({ client: read, table, sealer, signal: signal(), emit: async record => { records.push(record); } });
++          shared.set(table, { records, snapshot });
++        }
+         await read.query("COMMIT");
+       } finally { read.release(); }
++      expect(shared.get("file_versions")!.records[0].envelopes.length).toBeGreaterThan(1);
++      expect(JSON.stringify(shared.get("files_google_drive_tokens"))).not.toContain("synthetic-drive-access");
++      expect(JSON.stringify(shared.get("files_google_drive_tokens"))).not.toContain(access.ciphertext);
++      expect(JSON.stringify(shared.get("file_share_links"))).not.toContain(shareToken);
++      const spool = join(root, "database-spool");
++      await mkdir(spool, { mode: 0o700 });
++      const bundle = await captureDatabaseBundle({ pool: from, directory: spool, scope, sealer, maxBytes: 16 * 1024 * 1024, signal: signal() });
++      expect(JSON.stringify(bundle.header)).toBe(JSON.stringify(sealer.header));
++      expect((await readFile(join(spool, "bundle.json"), "utf8"))).not.toContain("synthetic-smtp-password");
++      const rejectedSpool = join(root, "database-spool-budget");
++      await mkdir(rejectedSpool, { mode: 0o700 });
++      await expect(captureDatabaseBundle({ pool: from, directory: rejectedSpool, scope, sealer, maxBytes: 1, signal: signal() })).rejects.toMatchObject({ code: "conflict" });
++      await expect(readFile(join(rejectedSpool, "bundle.json"))).rejects.toMatchObject({ code: "ENOENT" });
++      expect(JSON.stringify(integrations)).not.toContain("synthetic-smtp-password");
++      expect(JSON.stringify(integrations)).not.toContain("synthetic-secret-hook");
++      expect(JSON.stringify(integrations)).not.toContain("synthetic-relay-token");
++      expect(JSON.stringify(shared.get("app_stacks"))).not.toContain("synthetic-stack-secret");
+       expect(JSON.stringify(ingress)).not.toContain("synthetic-tunnel-token");
+       expect(JSON.stringify(ingress)).not.toContain("source-local.invalid");
+       const badSource = await from.connect();
+@@ -170,6 +274,16 @@ describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () =
+         await expect(exportIngressSettings(badSource, sealer, signal())).rejects.toMatchObject({ code: "conflict" });
+         await badSource.query("ROLLBACK");
+         await badSource.query("UPDATE public.settings SET cloudflare_tunnel_token_tag=$1 WHERE id='singleton'", [tunnel.tag]);
++        await badSource.query("UPDATE public.files_google_drive_tokens SET refresh_token_tag=NULL WHERE id='drive'");
++        await badSource.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++        await expect(exportPortableTable({ client: badSource, table: "files_google_drive_tokens", sealer, signal: signal(), emit: async () => {} })).rejects.toMatchObject({ code: "conflict" });
++        await badSource.query("ROLLBACK");
++        await badSource.query("UPDATE public.files_google_drive_tokens SET refresh_token_tag=$1 WHERE id='drive'", [refresh.tag]);
++        await badSource.query("UPDATE public.file_share_links SET path='../escape'");
++        await badSource.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++        await expect(exportPortableTable({ client: badSource, table: "file_share_links", sealer, signal: signal(), emit: async () => {} })).rejects.toMatchObject({ code: "conflict" });
++        await badSource.query("ROLLBACK");
++        await badSource.query("UPDATE public.file_share_links SET path='Documents/file.txt'");
+         vi.stubEnv("FILES_CREDENTIALS_KEY", targetFileKey);
+         await badSource.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+         await expect(exportIngressSettings(badSource, sealer, signal())).rejects.toMatchObject({ code: "conflict" });
+@@ -206,6 +320,38 @@ describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () =
+           records: input(), expected: snapshot, signal: signal() });
+         await expect(restoreIngressSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce,
+           opener, envelope: ingress, signal: signal() })).resolves.toEqual({ tunnelDesiredEnabled: true, domain: "example.invalid" });
++        const share = shared.get("file_share_links")!;
++        await expect(restorePortableTable({ client: write, table: "file_share_links", checkpointId: scope.checkpointId, localNonce: nonce,
++          opener, records: (async function* () { yield { ...share.records[0], keyDigest: "0".repeat(64) }; })(), expected: share.snapshot, signal: signal() })).rejects.toMatchObject({ code: "conflict" });
++        expect((await write.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(0);
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener,
++          records: input(), expected: snapshot, signal: signal() });
++        await restoreIngressSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener, envelope: ingress, signal: signal() });
++        await expect(restoreIntegrationSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce,
++          opener, envelopes: { ...integrations, smtp_password_secret: { ...integrations.smtp_password_secret, tag: "A".repeat(22) } }, signal: signal() })).rejects.toMatchObject({ code: "conflict" });
++        expect((await write.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(0);
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener,
++          records: input(), expected: snapshot, signal: signal() });
++        await restoreIngressSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener, envelope: ingress, signal: signal() });
++        const photo = shared.get("photos")!;
++        await expect(restorePortableTable({ client: write, table: "photos", checkpointId: scope.checkpointId, localNonce: nonce,
++          opener, records: (async function* () { yield* photo.records; })(), expected: photo.snapshot, signal: signal() })).rejects.toMatchObject({ code: "conflict" });
++        expect((await write.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(0);
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener,
++          records: input(), expected: snapshot, signal: signal() });
++        await restoreIngressSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener, envelope: ingress, signal: signal() });
++        for (const table of tables) {
++          const dataset = shared.get(table)!;
++          const stream = async function* () { yield* dataset.records; };
++          await expect(restorePortableTable({ client: write, table, checkpointId: scope.checkpointId, localNonce: nonce,
++            opener, records: stream(), expected: dataset.snapshot, signal: signal(), verifyPhotoCompatibility: compatibility, verifyStackCompatibility: stackCompatibility })).resolves.toEqual(dataset.snapshot);
++        }
++        await expect(restoreIntegrationSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce,
++          opener, envelopes: integrations, signal: signal() })).resolves.toEqual({ photoModelDesired: true, autoUpdateDesired: true, mcpDesired: true,
++          offsiteDesired: true, remoteAccessDesired: true });
+         await write.query("COMMIT");
+       } finally { write.release(); }
+       const actual = (await to.query("SELECT to_jsonb(u) AS row FROM public.users u WHERE id='synthetic-user'")).rows[0].row;
+@@ -223,6 +369,58 @@ describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () =
+       expect(decryptFileSecret({ ciphertext: settings.cloudflare_api_token_ciphertext,
+         iv: settings.cloudflare_api_token_iv, tag: settings.cloudflare_api_token_tag })).toBe("synthetic-api-token");
+       expect(() => decryptFileSecret(tunnel)).toThrow();
++      expect((await to.query("SELECT url FROM public.desktop_links")).rows[0].url).toBe("https://example.invalid");
++      expect((await to.query("SELECT settings->>'counter' AS counter FROM public.file_history_preferences")).rows[0].counter).toBe("9007199254740993");
++      expect((await to.query("SELECT cover_photo_id FROM public.photo_albums")).rows[0].cover_photo_id).toBe("photo");
++      expect((await to.query("SELECT hidden FROM public.photo_people")).rows[0].hidden).toBe(true);
++      expect((await to.query("SELECT album_id,photo_id FROM public.photo_album_items")).rows[0]).toEqual({ album_id: "album", photo_id: "photo" });
++      expect((await to.query("SELECT compose_content FROM public.custom_store_apps")).rows[0].compose_content).toBe("services: {}");
++      expect((await to.query("SELECT display_name FROM public.container_customizations")).rows[0].display_name).toBe("Test Container");
++      expect((await to.query("SELECT body FROM public.notifications")).rows[0].body).toBe("Synthetic history");
++      expect((await to.query("SELECT key_hash,last_used_at FROM public.mcp_keys")).rows[0]).toEqual({ key_hash: "synthetic-hash", last_used_at: null });
++      expect((await to.query("SELECT enabled,last_run_status,next_run_at FROM public.scheduled_tasks")).rows[0]).toEqual({ enabled: false, last_run_status: null, next_run_at: null });
++      expect((await to.query("SELECT restart_policy,state,restart_count FROM public.app_health")).rows[0]).toEqual({ restart_policy: "no", state: "unknown", restart_count: 0 });
++      const drive = (await to.query("SELECT * FROM public.files_google_drive_tokens WHERE id='drive'")).rows[0];
++      expect(decryptFileSecret({ ciphertext: drive.access_token_ciphertext, iv: drive.access_token_iv, tag: drive.access_token_tag })).toBe("synthetic-drive-access");
++      expect(decryptFileSecret({ ciphertext: drive.refresh_token_ciphertext, iv: drive.refresh_token_iv, tag: drive.refresh_token_tag })).toBe("synthetic-drive-refresh");
++      expect(drive.access_token_ciphertext).not.toBe(access.ciphertext);
++      expect((await to.query("SELECT refresh_token_ciphertext FROM public.files_google_drive_tokens WHERE id='drive-no-refresh'")).rows[0].refresh_token_ciphertext).toBeNull();
++      expect((await to.query("SELECT token,path FROM public.file_share_links")).rows[0]).toEqual({ token: shareToken, path: "Documents/file.txt" });
++      expect((await to.query("SELECT paths FROM public.files_favorites")).rows[0].paths).toEqual(["Documents", "Pictures"]);
++      expect((await to.query("SELECT trash_path,original_path FROM public.files_trash_entries")).rows[0]).toEqual({ trash_path: "Trash/file.txt", original_path: "Documents/file.txt" });
++      expect((await to.query("SELECT shared_path FROM public.files_local_shares")).rows[0].shared_path).toBe("Shared/Documents");
++      const network = (await to.query("SELECT * FROM public.files_network_shares")).rows[0];
++      expect(network.mount_path).toBe("Network/example.invalid/Media");
++      expect(decryptFileSecret({ ciphertext: network.password_ciphertext, iv: network.password_iv, tag: network.password_tag })).toBe("synthetic-drive-access");
++      expect((await to.query("SELECT size_bytes,stored_bytes,digest,payload FROM public.file_versions")).rows[0]).toEqual({ size_bytes: version.sizeBytes, stored_bytes: version.storedBytes, digest: version.digest, payload: version.payload });
++      expect((await to.query("SELECT path,size_bytes FROM public.photos")).rows[0]).toEqual({ path: "Pictures/test.jpg", size_bytes: "123" });
++      expect((await to.query("SELECT clip FROM public.photo_embeddings")).rows[0].clip).toHaveLength(3);
++      expect((await to.query("SELECT person_id,embedding FROM public.photo_faces")).rows[0]).toMatchObject({ person_id: "person" });
++      expect(compatibility).toHaveBeenCalledTimes(3);
++      expect(stackCompatibility).toHaveBeenCalledTimes(1);
++      expect((await to.query("SELECT env_json, status FROM public.app_stacks")).rows[0]).toEqual({ env_json: { SYNTHETIC_ENV: "synthetic-stack-secret" }, status: "installed" });
++      expect(settings).toMatchObject({ google_client_id: "synthetic-client", timezone: "America/Toronto", smtp_json: {}, smtp_password_secret: null,
++        webhooks_secret: null, offsite_json: {}, offsite_password_secret: null, remote_access_json: {}, remote_access_token_secret: null,
++        photos_ml_enabled: false, apps_auto_update: false, mcp_enabled: false, domains_json: [] });
++      expect(decryptFileSecret({ ciphertext: settings.google_client_secret_ciphertext, iv: settings.google_client_secret_iv, tag: settings.google_client_secret_tag })).toBe("synthetic-google-client-secret");
++
++      // Disposable test stage only: clear the previously verified adapter fixture.
++      await to.query("TRUNCATE public.users, public." + tables.join(", public.") + " CASCADE");
++      const bundleOptions = { pool: to, directory: spool, scope, localNonce: nonce, expectedManifestDigest: bundle.manifestDigest,
++        opener, maxBytes: 16 * 1024 * 1024, signal: signal(), verifyPhotoCompatibility: compatibility, verifyStackCompatibility: stackCompatibility };
++      // Fail late, after earlier table inserts. The complete stage must roll back.
++      const historyFile = join(spool, "file_versions.ndjson");
++      const historyContents = await readFile(historyFile);
++      await appendFile(historyFile, "{}\n");
++      await expect(restoreDatabaseBundle(bundleOptions)).rejects.toMatchObject({ code: "conflict" });
++      expect((await to.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(0);
++      expect((await to.query("SELECT count(*)::int AS count FROM public.app_stacks")).rows[0].count).toBe(0);
++      await writeFile(historyFile, historyContents);
++      await expect(restoreDatabaseBundle({ ...bundleOptions, expectedManifestDigest: "0".repeat(64) })).rejects.toMatchObject({ code: "conflict" });
++      await expect(restoreDatabaseBundle(bundleOptions)).resolves.toMatchObject({ manifestDigest: bundle.manifestDigest, catalogDigest: bundle.catalogDigest });
++      expect((await to.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(66);
++      expect((await to.query("SELECT token FROM public.file_share_links")).rows[0].token).toBe(shareToken);
++      expect((await to.query("SELECT enabled FROM public.scheduled_tasks")).rows[0].enabled).toBe(false);
+     } finally {
+       sealer.destroy(); opener.destroy();
+       await Promise.all(pools.map(pool => pool.end()));
+diff --git a/lib/server/modules/ha/data-policy.ts b/lib/server/modules/ha/data-policy.ts
+index 5087b2e..ec64f02 100644
+--- a/lib/server/modules/ha/data-policy.ts
++++ b/lib/server/modules/ha/data-policy.ts
+@@ -106,3 +106,9 @@ export function settingDisposition(column: string): Disposition {
+   }
+   throw new ClusterStateError("invalid");
+ }
++
++/** Every portable table, excluding node-local and derived state. */
++export function assertPortableAdapterCoverage(names: readonly string[]) {
++  const expected = Object.entries(tables).filter(([, policy]) => policy.disposition === "adapter" || policy.disposition === "shared").map(([name]) => name);
++  if (!exact(expected, names)) throw new ClusterStateError("conflict");
++}
+diff --git a/lib/server/modules/ha/database-bundle.ts b/lib/server/modules/ha/database-bundle.ts
+new file mode 100644
+index 0000000..057a9b9
+--- /dev/null
++++ b/lib/server/modules/ha/database-bundle.ts
+@@ -0,0 +1,256 @@
++import "server-only";
++
++import { createHash } from "node:crypto";
++import { constants } from "node:fs";
++import { open, readdir, type FileHandle } from "node:fs/promises";
++import type { Pool, PoolClient } from "pg";
++import { z } from "zod";
++import { openManagedDirectory } from "./storage-measure";
++import { checkpointScopeSchema, type CheckpointScope } from "./replica-manifest";
++import { assertPortableAdapterCoverage } from "./data-policy";
++import { readHaDatabaseCatalog } from "./database-inventory";
++import { assertStagingDatabase } from "./database-stage-guard";
++import { exportPortableUsers, restorePortableUsers, type PortableUser } from "./user-data-adapter";
++import { exportPortableTable, restorePortableTable, type PortableTable, type PortableTableRow,
++  type PhotoCompatibilityCheck, type StackCompatibilityCheck } from "./portable-table-adapter";
++import { exportIngressSettings, restoreIngressSettings } from "./ingress-settings-adapter";
++import { exportIntegrationSettings, restoreIntegrationSettings } from "./integration-settings-adapter";
++import { secretTransferHeaderSchema, secretEnvelopeSchema, type createSecretSealer, type createSecretOpener } from "./secret-envelope";
++import { ClusterStateError } from "./state";
++
++// Fixed dependency order, including photos before album membership/ML results
++// and users before all personal data. Data-policy coverage rejects omissions.
++const tables = ["desktop_links", "file_history_preferences", "photos", "photo_albums", "photo_people", "photo_album_items",
++  "photo_embeddings", "photo_faces", "custom_store_apps", "container_customizations", "app_stacks", "notifications", "mcp_keys",
++  "scheduled_tasks", "app_health", "files_google_drive_tokens", "file_share_links", "files_favorites", "files_trash_entries",
++  "files_local_shares", "files_network_shares", "file_versions"] as const satisfies readonly PortableTable[];
++const files = ["users.ndjson", ...tables.map(table => table + ".ndjson"), "bundle.json"].sort();
++const digest = z.string().regex(/^[a-f0-9]{64}$/);
++const snapshot = z.strictObject({ rows: z.number().int().min(0).max(10_000_000), digest });
++const manifestSchema = z.strictObject({
++  version: z.literal(1), scope: checkpointScopeSchema, catalogDigest: digest, header: secretTransferHeaderSchema,
++  users: snapshot, tables: z.array(snapshot.extend({ table: z.enum(tables) })).length(tables.length),
++  ingress: secretEnvelopeSchema, integrations: z.record(z.string().max(100), secretEnvelopeSchema),
++});
++const userRecord = z.strictObject({ id: z.string().min(1).max(256), envelope: secretEnvelopeSchema });
++const tableRecord = z.strictObject({ keyDigest: digest, envelopes: z.array(secretEnvelopeSchema).min(1).max(5) });
++type Sealer = Awaited<ReturnType<typeof createSecretSealer>>;
++type Opener = Awaited<ReturnType<typeof createSecretOpener>>;
++type DatabaseBundleManifest = z.infer<typeof manifestSchema>;
++const MAX_LINE = 512 * 1024;
++const MAX_MANIFEST = 1024 * 1024;
++function conflict(): never { throw new ClusterStateError("conflict"); }
++function withinBudget(value: number) {
++  if (!Number.isSafeInteger(value) || value < 1) conflict();
++}
++async function privateDirectory(directory: string) {
++  const handle = await openManagedDirectory(directory);
++  try {
++    const stat = await handle.stat();
++    if ((stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) conflict();
++    return handle;
++  } catch (error) { await handle.close(); throw error; }
++}
++function filePath(directory: FileHandle, name: string) {
++  if (!files.includes(name)) conflict();
++  return "/proc/self/fd/" + directory.fd + "/" + name;
++}
++function hash(data: Buffer) { return createHash("sha256").update(data).digest("hex"); }
++function checkBudget(maxBytes: number) {
++  withinBudget(maxBytes);
++  let total = 0;
++  return (n: number) => { total += n; if (!Number.isSafeInteger(total) || total > maxBytes) conflict(); };
++}
++async function writeAll(file: FileHandle, data: Buffer) {
++  for (let offset = 0; offset < data.length;) {
++    const { bytesWritten } = await file.write(data, offset, data.length - offset);
++    if (!bytesWritten) conflict();
++    offset += bytesWritten;
++  }
++}
++async function writeRecords<T, R>(directory: FileHandle, name: string, budget: (n: number) => void,
++  produce: (emit: (row: T) => Promise<void>) => Promise<R>) {
++  const file = await open(filePath(directory, name), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
++  try {
++    const result = await produce(async row => {
++      const data = Buffer.from(JSON.stringify(row) + "\n");
++      if (data.length > MAX_LINE) conflict();
++      budget(data.length);
++      await writeAll(file, data);
++    });
++    await file.sync();
++    return result;
++  } finally { await file.close(); }
++}
++async function openRecordFile(directory: FileHandle, name: string, budget: (n: number) => void) {
++  const file = await open(filePath(directory, name), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
++  try {
++    const info = await file.stat();
++    if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o777) !== 0o600 || (process.getuid && info.uid !== process.getuid())) conflict();
++    budget(info.size);
++    return { file, info };
++  } catch (error) { await file.close(); throw error; }
++}
++async function unchanged(file: FileHandle, before: Awaited<ReturnType<FileHandle["stat"]>>) {
++  const after = await file.stat();
++  if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
++      after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs || after.nlink !== 1) conflict();
++}
++async function* readRecords<T>(directory: FileHandle, name: string, budget: (n: number) => void,
++  schema: z.ZodType<T>, signal: AbortSignal): AsyncGenerator<T> {
++  const { file, info } = await openRecordFile(directory, name, budget);
++  try {
++    const buffer = Buffer.alloc(64 * 1024);
++    let tail = Buffer.alloc(0), total = 0;
++    while (total < info.size) {
++      signal.throwIfAborted();
++      const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, info.size - total), total);
++      if (!bytesRead) conflict();
++      total += bytesRead;
++      const chunk = Buffer.concat([tail, buffer.subarray(0, bytesRead)]);
++      let offset = 0;
++      for (let end = chunk.indexOf(10, offset); end !== -1; end = chunk.indexOf(10, offset)) {
++        if (end === offset || end - offset >= MAX_LINE) conflict();
++        yield schema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(chunk.subarray(offset, end))));
++        offset = end + 1;
++      }
++      tail = Buffer.from(chunk.subarray(offset));
++      if (tail.length >= MAX_LINE) conflict();
++    }
++    if (tail.length) conflict();
++    await unchanged(file, info);
++  } finally { await file.close(); }
++}
++async function readManifest(directory: FileHandle, expected: string, budget: (n: number) => void) {
++  const { file, info } = await openRecordFile(directory, "bundle.json", budget);
++  try {
++    if (!info.size || info.size > MAX_MANIFEST) conflict();
++    const buffer = Buffer.alloc(info.size);
++    for (let offset = 0; offset < buffer.length;) {
++      const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
++      if (!bytesRead) conflict();
++      offset += bytesRead;
++    }
++    await unchanged(file, info);
++    if (hash(buffer) !== expected) conflict();
++    const manifest = manifestSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer)));
++    if (!manifest.tables.every((table, index) => table.table === tables[index])) conflict();
++    return manifest;
++  } finally { await file.close(); }
++}
++
++/** Capture a consistent DB-only bundle into an empty, locally approved
++ * private spool. Caller must quiesce workload writes across all datasets,
++ * provision storage budget and bind this directory's verified file manifest
++ * to the authenticated checkpoint. A failure leaves an incomplete, unusable
++ * spool for coordinator cleanup; bundle.json is published only at the end.
++ * No plaintext application secrets ever enter the spool.
++ */
++export async function captureDatabaseBundle(options: {
++  pool: Pick<Pool, "connect">; directory: string; scope: CheckpointScope;
++  sealer: Sealer; maxBytes: number; signal: AbortSignal;
++}) {
++  const { pool, directory, scope, sealer, maxBytes, signal } = options;
++  assertPortableAdapterCoverage(["users", "settings", ...tables]);
++  if (JSON.stringify(checkpointScopeSchema.parse(scope)) !== JSON.stringify(sealer.scope)) conflict();
++  const budget = checkBudget(maxBytes);
++  const root = await privateDirectory(directory);
++  try {
++    if ((await readdir("/proc/self/fd/" + root.fd)).length) conflict();
++    const client = await pool.connect();
++    let failed = true;
++    try {
++      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++      await client.query("SET LOCAL lock_timeout = '2s'");
++      await client.query("SET LOCAL statement_timeout = '60s'");
++      await client.query("SET LOCAL search_path = pg_catalog");
++      const catalog = await readHaDatabaseCatalog(client);
++      const users = await writeRecords<PortableUser, DatabaseBundleManifest["users"]>(root, "users.ndjson", budget,
++        emit => exportPortableUsers(client, sealer, signal, emit));
++      if (!users.rows) conflict();
++      const ingress = await exportIngressSettings(client, sealer, signal);
++      const integrations = await exportIntegrationSettings(client, sealer, signal);
++      const results: DatabaseBundleManifest["tables"] = [];
++      for (const table of tables) {
++        results.push(await writeRecords<PortableTableRow, DatabaseBundleManifest["tables"][number]>(root, table + ".ndjson", budget,
++          emit => exportPortableTable({ client, table, signal, sealer, emit })));
++      }
++      const manifest = manifestSchema.parse({ version: 1, scope, catalogDigest: catalog.digest,
++        header: sealer.header, users, tables: results, ingress, integrations });
++      const data = Buffer.from(JSON.stringify(manifest));
++      if (data.length > MAX_MANIFEST) conflict();
++      budget(data.length);
++      signal.throwIfAborted();
++      await client.query("COMMIT");
++      const file = await open(filePath(root, "bundle.json"), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
++      try { await writeAll(file, data); await file.sync(); } finally { await file.close(); }
++      await root.sync();
++      signal.throwIfAborted();
++      failed = false;
++      return { manifestDigest: hash(data), catalogDigest: catalog.digest, header: manifest.header };
++    } catch {
++      await client.query("ROLLBACK").catch(() => undefined);
++      return conflict();
++    } finally { client.release(failed); }
++  } finally { await root.close(); }
++}
++
++async function assertExcludedEmpty(client: Pick<PoolClient, "query">) {
++  const result = await client.query(`SELECT 1 FROM (
++    SELECT 1 FROM public.sessions UNION ALL SELECT 1 FROM public.sign_in_events UNION ALL SELECT 1 FROM public.app_operations
++    UNION ALL SELECT 1 FROM public.scheduled_task_executions UNION ALL SELECT 1 FROM public.pairing_codes
++    UNION ALL SELECT 1 FROM public.mcp_activity UNION ALL SELECT 1 FROM public.apps
++  ) excluded LIMIT 1`);
++  if (result.rows.length) conflict();
++}
++
++/** Restore from fully authenticated dataset bytes, not an untrusted path,
++ * into a fresh marked isolated target DB. Caller supplies validated recipient
++ * opener, trusted scope/digest, and real compatibility verifiers. Never
++ * opens a live app DB, enables ingress, or grants ownership.
++ */
++export async function restoreDatabaseBundle(options: {
++  pool: Pick<Pool, "connect">; directory: string; scope: CheckpointScope; localNonce: string;
++  expectedManifestDigest: string; opener: Opener; maxBytes: number; signal: AbortSignal;
++  verifyPhotoCompatibility: PhotoCompatibilityCheck; verifyStackCompatibility: StackCompatibilityCheck;
++}) {
++  const { pool, directory, scope, localNonce, expectedManifestDigest, opener, maxBytes, signal } = options;
++  assertPortableAdapterCoverage(["users", "settings", ...tables]);
++  const budget = checkBudget(maxBytes);
++  const root = await privateDirectory(directory);
++  try {
++    if (JSON.stringify((await readdir("/proc/self/fd/" + root.fd)).sort()) !== JSON.stringify(files)) conflict();
++    const manifest = await readManifest(root, expectedManifestDigest, budget);
++    if (JSON.stringify(manifest.scope) !== JSON.stringify(checkpointScopeSchema.parse(scope)) ||
++        JSON.stringify(manifest.scope) !== JSON.stringify(opener.scope) ||
++        JSON.stringify(manifest.header) !== JSON.stringify(opener.header) || !manifest.users.rows) conflict();
++    const client = await pool.connect();
++    let failed = true;
++    try {
++      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++      await client.query("SET LOCAL lock_timeout = '2s'");
++      await client.query("SET LOCAL statement_timeout = '60s'");
++      await client.query("SET LOCAL search_path = pg_catalog");
++      await assertStagingDatabase(client, scope.checkpointId, localNonce);
++      if ((await readHaDatabaseCatalog(client)).digest !== manifest.catalogDigest) conflict();
++      await assertExcludedEmpty(client);
++      const common = { client, checkpointId: scope.checkpointId, localNonce, opener, signal };
++      await restorePortableUsers({ ...common, records: readRecords(root, "users.ndjson", budget, userRecord, signal), expected: manifest.users });
++      const ingress = await restoreIngressSettings({ ...common, envelope: manifest.ingress });
++      const integrations = await restoreIntegrationSettings({ ...common, envelopes: manifest.integrations });
++      for (const expected of manifest.tables) {
++        await restorePortableTable({ ...common, table: expected.table, expected,
++          records: readRecords(root, expected.table + ".ndjson", budget, tableRecord, signal),
++          verifyPhotoCompatibility: options.verifyPhotoCompatibility, verifyStackCompatibility: options.verifyStackCompatibility });
++      }
++      signal.throwIfAborted();
++      await assertExcludedEmpty(client);
++      await client.query("COMMIT");
++      failed = false;
++      return { manifestDigest: expectedManifestDigest, catalogDigest: manifest.catalogDigest, ingress, integrations };
++    } catch {
++      await client.query("ROLLBACK").catch(() => undefined);
++      return conflict();
++    } finally { client.release(failed); }
++  } finally { await root.close(); }
++}
+diff --git a/lib/server/modules/ha/database-inventory.ts b/lib/server/modules/ha/database-inventory.ts
+index b8705ea..b41f4ee 100644
+--- a/lib/server/modules/ha/database-inventory.ts
++++ b/lib/server/modules/ha/database-inventory.ts
+@@ -1,7 +1,7 @@
+ import "server-only";
+ 
+ import { createHash } from "node:crypto";
+-import type { Pool } from "pg";
++import type { Pool, PoolClient } from "pg";
+ import { assertDataPolicyCoverage } from "./data-policy";
+ import { ClusterStateError } from "./state";
+ 
+@@ -100,6 +100,13 @@ function catalogFingerprint(columns: Column[], facts: Fact[]) {
+   return { digest: hash.digest("hex"), tables: inventory.size, columns: columns.length };
+ }
+ 
++/** Caller already holds the consistent transaction and trusted local DB. */
++export async function readHaDatabaseCatalog(client: Pick<PoolClient, "query">) {
++  const columns = await client.query<Column>(COLUMNS);
++  const facts = await client.query<Fact>(FACTS);
++  return catalogFingerprint(columns.rows, facts.rows);
++}
++
+ /** Read-only compatibility inventory, not a replication or restore grant.
+  * Call using the existing trusted local pool, never a peer-supplied DSN.
+  * Two compatible fingerprints still require explicit data adapters, a
+@@ -114,9 +121,7 @@ export async function inspectHaDatabase(pool: Pick<Pool, "connect">) {
+     await client.query("SET LOCAL statement_timeout = '10s'");
+     await client.query("SET LOCAL lock_timeout = '2s'");
+     await client.query("SET LOCAL search_path = pg_catalog");
+-    const columns = await client.query<Column>(COLUMNS);
+-    const facts = await client.query<Fact>(FACTS);
+-    const result = catalogFingerprint(columns.rows, facts.rows);
++    const result = await readHaDatabaseCatalog(client);
+     await client.query("COMMIT");
+     failed = false;
+     return result;
+diff --git a/lib/server/modules/ha/integration-settings-adapter.ts b/lib/server/modules/ha/integration-settings-adapter.ts
+new file mode 100644
+index 0000000..840ad84
+--- /dev/null
++++ b/lib/server/modules/ha/integration-settings-adapter.ts
+@@ -0,0 +1,123 @@
++import "server-only";
++
++import type { PoolClient } from "pg";
++import { z } from "zod";
++import { decryptSecret, encryptSecret } from "@/lib/server/modules/files/secrets";
++import type { createSecretOpener, createSecretSealer, SecretEnvelope } from "./secret-envelope";
++import { assertStagingDatabase, transactionMode } from "./database-stage-guard";
++import { ClusterStateError } from "./state";
++
++type Client = Pick<PoolClient, "query">;
++type Sealer = Pick<Awaited<ReturnType<typeof createSecretSealer>>, "seal">;
++type Opener = Pick<Awaited<ReturnType<typeof createSecretOpener>>, "open">;
++const label = "settings:integrations-v1";
++const nullable = z.string().min(1).max(64 * 1024).nullable();
++const object = z.record(z.string(), z.unknown());
++const fields = {
++  google_client_id: nullable, google_redirect_uri: nullable, timezone: nullable,
++  wake_devices_json: z.array(object), smtp_json: object, offsite_json: object, domains_json: z.array(object),
++  photos_ml_enabled: z.boolean(), apps_auto_update: z.boolean(), mcp_enabled: z.boolean(), remote_access_json: object,
++};
++const secrets = {
++  smtp_password_secret: nullable, webhooks_secret: nullable, push_devices_secret: nullable, offsite_password_secret: nullable,
++  remote_access_token_secret: nullable, remote_access_account_secret: nullable,
++};
++const stored = z.strictObject({ ...fields, ...secrets,
++  google_client_secret_ciphertext: nullable, google_client_secret_iv: nullable, google_client_secret_tag: nullable });
++const portable = z.strictObject({ ...fields, ...secrets, googleClientSecret: nullable });
++const encrypted = z.strictObject({ ciphertext: z.string().min(1), iv: z.string().min(1), tag: z.string().min(1) });
++type Portable = z.infer<typeof portable>;
++function conflict(): never { throw new ClusterStateError("conflict"); }
++function unwrap(value: string | null) {
++  if (value === null) return null;
++  const plain = decryptSecret(encrypted.parse(JSON.parse(value)));
++  if (!plain) conflict();
++  return plain;
++}
++function googleSecret(ciphertext: string | null, iv: string | null, tag: string | null) {
++  if (ciphertext === null && iv === null && tag === null) return null;
++  if (!ciphertext || !iv || !tag) conflict();
++  const plain = decryptSecret({ ciphertext, iv, tag });
++  if (!plain) conflict();
++  return plain;
++}
++function assertReady(input: Portable) {
++  if (Boolean(input.google_client_id) !== Boolean(input.googleClientSecret)) conflict();
++  for (const value of [input.webhooks_secret, input.push_devices_secret]) {
++    if (value !== null && !Array.isArray(JSON.parse(value))) conflict();
++  }
++  if (input.offsite_json.enabled === true &&
++      (typeof input.offsite_json.shareId !== "string" || !input.offsite_json.shareId ||
++        (input.offsite_json.encrypt !== false && !input.offsite_password_secret))) conflict();
++  if (input.remote_access_json.name && !input.remote_access_token_secret) conflict();
++}
++
++/** Remaining reviewed settings. No node-local identity, VPN, storage, telemetry,
++ * onboarding, local session secret or Tailscale settings are exported.
++ * All source credentials must be readable, never silently dropped.
++ */
++export async function exportIntegrationSettings(client: Client, sealer: Sealer, signal: AbortSignal) {
++  try {
++    signal.throwIfAborted();
++    await transactionMode(client, true);
++    const result = await client.query<{ row: unknown }>(`
++      SELECT CASE WHEN octet_length(to_jsonb(s)::text) <= 262144 THEN to_jsonb(s) END AS row
++      FROM (SELECT google_client_id,google_redirect_uri,timezone,wake_devices_json,smtp_json,offsite_json,domains_json,
++        photos_ml_enabled,apps_auto_update,mcp_enabled,remote_access_json,smtp_password_secret,webhooks_secret,push_devices_secret,
++        offsite_password_secret,remote_access_token_secret,remote_access_account_secret,
++        google_client_secret_ciphertext,google_client_secret_iv,google_client_secret_tag
++        FROM public.settings WHERE id='singleton') s`);
++    if (result.rows.length !== 1) conflict();
++    const { google_client_secret_ciphertext: c, google_client_secret_iv: i, google_client_secret_tag: t, ...source } =
++      stored.parse(result.rows[0].row);
++    const desired = portable.parse({ ...source, googleClientSecret: googleSecret(c, i, t),
++      smtp_password_secret: unwrap(source.smtp_password_secret), webhooks_secret: unwrap(source.webhooks_secret),
++      push_devices_secret: unwrap(source.push_devices_secret), offsite_password_secret: unwrap(source.offsite_password_secret),
++      remote_access_token_secret: unwrap(source.remote_access_token_secret), remote_access_account_secret: unwrap(source.remote_access_account_secret),
++    });
++    assertReady(desired);
++    // Independent authenticated fields keep individual secret envelopes bounded.
++    const envelopes = Object.fromEntries(Object.entries(desired).map(([key, value]) =>
++      [key, sealer.seal(label + ":" + key, JSON.stringify(value))]));
++    signal.throwIfAborted();
++    return envelopes;
++  } catch { return conflict(); }
++}
++
++/** Store Google config with the local key, and retain benign preferences.
++ * Disable every externally active integration in the isolated stage; its
++ * desired values remain in the authenticated sealed checkpoint for fenced
++ * activation. No network calls or changes to host time, DNS, mounts or jobs.
++ */
++export async function restoreIntegrationSettings(options: {
++  client: Client; checkpointId: string; localNonce: string; opener: Opener;
++  envelopes: Record<string, SecretEnvelope>; signal: AbortSignal;
++}) {
++  const { client, checkpointId, localNonce, opener, envelopes, signal } = options;
++  try {
++    signal.throwIfAborted();
++    await assertStagingDatabase(client, checkpointId, localNonce);
++    const keys = Object.keys(portable.shape);
++    if (Object.keys(envelopes).length !== keys.length || !keys.every(key => Object.hasOwn(envelopes, key))) conflict();
++    const desired = portable.parse(Object.fromEntries(keys.map(key =>
++      [key, JSON.parse(opener.open(label + ":" + key, envelopes[key]))])));
++    assertReady(desired);
++    const google = desired.googleClientSecret ? encryptSecret(desired.googleClientSecret) : { ciphertext: null, iv: null, tag: null };
++    const result = await client.query(`
++      UPDATE public.settings SET google_client_id=$1,google_redirect_uri=$2,timezone=$3,wake_devices_json=$4::jsonb,
++        google_client_secret_ciphertext=$5,google_client_secret_iv=$6,google_client_secret_tag=$7,
++        smtp_json='{}'::jsonb,smtp_password_secret=NULL,webhooks_secret=NULL,push_devices_secret=NULL,
++        offsite_json='{}'::jsonb,offsite_password_secret=NULL,domains_json='[]'::jsonb,
++        photos_ml_enabled=false,apps_auto_update=false,mcp_enabled=false,remote_access_json='{}'::jsonb,
++        remote_access_token_secret=NULL,remote_access_account_secret=NULL
++      WHERE id='singleton'`, [desired.google_client_id, desired.google_redirect_uri, desired.timezone, JSON.stringify(desired.wake_devices_json),
++      google.ciphertext, google.iv, google.tag]);
++    if (result.rowCount !== 1) conflict();
++    signal.throwIfAborted();
++    return { photoModelDesired: desired.photos_ml_enabled, autoUpdateDesired: desired.apps_auto_update,
++      mcpDesired: desired.mcp_enabled, offsiteDesired: desired.offsite_json.enabled === true, remoteAccessDesired: Boolean(desired.remote_access_json.name) };
++  } catch {
++    await client.query("ROLLBACK").catch(() => undefined);
++    return conflict();
++  }
++}
+diff --git a/lib/server/modules/ha/local-record.ts b/lib/server/modules/ha/local-record.ts
+index 66a3671..cd85776 100644
+--- a/lib/server/modules/ha/local-record.ts
++++ b/lib/server/modules/ha/local-record.ts
+@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
+ import { ClusterStateError } from "./state";
+ 
+ const MAX_RECORD_BYTES = 64 * 1024;
+-type RecordName = "state.json" | "enrollment.json" | "pairing.json" | "identity.json" | "join-intent.json" | "ha-events.json" | "checkpoint.json";
++type RecordName = "state.json" | "enrollment.json" | "pairing.json" | "identity.json" | "join-intent.json" | "ha-events.json" | "checkpoint.json" | "recipient-key.json";
+ 
+ function isCode(error: unknown, code: string) {
+   return typeof error === "object" && error !== null && "code" in error && error.code === code;
+diff --git a/lib/server/modules/ha/portable-table-adapter.ts b/lib/server/modules/ha/portable-table-adapter.ts
+new file mode 100644
+index 0000000..3259312
+--- /dev/null
++++ b/lib/server/modules/ha/portable-table-adapter.ts
+@@ -0,0 +1,341 @@
++import "server-only";
++
++import { createHash } from "node:crypto";
++import path from "node:path";
++import type { PoolClient } from "pg";
++import { tableDisposition } from "./data-policy";
++import { assertStagingDatabase, transactionMode } from "./database-stage-guard";
++import type { createSecretSealer, createSecretOpener, SecretEnvelope } from "./secret-envelope";
++import { ClusterStateError } from "./state";
++import { decryptSecret, encryptSecret } from "@/lib/server/modules/files/secrets";
++import { manifestPathSegments } from "./replica-manifest";
++import { decodeVersion } from "@/lib/server/modules/files/file-history-policy";
++import { historyFolder } from "@/lib/shared/contracts/file-history";
++
++const specs = {
++  desktop_links: { policy: "shared", keys: ["id"], columns: ["id", "name", "url", "icon_url", "created_at"] },
++  file_history_preferences: { policy: "shared", keys: ["user_id"], columns: ["user_id", "settings"] },
++  photo_albums: { policy: "shared", keys: ["id"], columns: ["id", "name", "cover_photo_id", "created_at"] },
++  photo_people: { policy: "shared", keys: ["id"], columns: ["id", "name", "hidden", "cover_face_id", "created_at"] },
++  photo_album_items: { policy: "shared", keys: ["album_id", "photo_id"], columns: ["album_id", "photo_id", "added_at"] },
++  // These are independently reviewed adapters, not a generic dynamic copy.
++  custom_store_apps: { policy: "adapter", keys: ["app_id"], columns: ["app_id", "name", "icon_url", "web_ui_url", "source_type",
++    "source_text", "compose_content", "repository_url", "source_url", "source_ref", "source_checksum", "last_imported_at", "created_at", "updated_at"] },
++  container_customizations: { policy: "adapter", keys: ["container_name"], columns: ["container_name", "display_name", "icon_url", "dashboard_url", "updated_at"] },
++  notifications: { policy: "adapter", keys: ["id"], columns: ["id", "title", "body", "kind", "category", "read", "created_at"] },
++  mcp_keys: { policy: "adapter", keys: ["id"], columns: ["id", "name", "key_hash", "key_hint", "scope", "created_at", "last_used_at"],
++    reset: { last_used_at: "NULL" } },
++  scheduled_tasks: { policy: "adapter", keys: ["id"], columns: ["id", "label", "task_type", "task_config", "cron_expression", "enabled", "last_run_at",
++    "last_run_status", "last_run_output", "next_run_at", "created_at", "updated_at"],
++    reset: { enabled: "false", last_run_at: "NULL", last_run_status: "NULL", last_run_output: "NULL", next_run_at: "NULL" } },
++  files_google_drive_tokens: { policy: "adapter", keys: ["id"], columns: ["id", "email", "display_name", "access_token_ciphertext",
++    "access_token_iv", "access_token_tag", "refresh_token_ciphertext", "refresh_token_iv", "refresh_token_tag", "expires_at", "created_at", "updated_at"],
++    secretGroups: [{ prefix: "access_token", required: true }, { prefix: "refresh_token", required: false }] },
++  files_favorites: { policy: "adapter", keys: ["user_id"], columns: ["user_id", "paths", "updated_at"] },
++  file_share_links: { policy: "adapter", keys: ["token"], columns: ["token", "path", "expires_at", "password_hash", "allow_download", "created_at"] },
++  files_trash_entries: { policy: "adapter", keys: ["id"], columns: ["id", "trash_path", "original_path", "deleted_at"] },
++  files_local_shares: { policy: "adapter", keys: ["id"], columns: ["id", "share_name", "source_path", "shared_path", "created_at", "updated_at"] },
++  files_network_shares: { policy: "adapter", keys: ["id"], columns: ["id", "host", "share", "username", "password_ciphertext", "password_iv", "password_tag", "mount_path", "created_at", "updated_at"],
++    secretGroups: [{ prefix: "password", required: true }] },
++  file_versions: { policy: "adapter", keys: ["id"], columns: ["id", "user_id", "path", "captured_at", "size_bytes", "stored_bytes", "digest", "payload"], maxBytes: 256 * 1024 },
++  photos: { policy: "adapter", keys: ["id"], columns: ["id", "path", "size_bytes", "mtime", "taken_at", "width", "height", "is_video", "lat", "lon", "place", "camera", "exposure",
++    "favorite", "has_thumb", "ml_done", "indexed_at", "missing_since"] },
++  photo_embeddings: { policy: "adapter", keys: ["photo_id"], columns: ["photo_id", "clip"] },
++  photo_faces: { policy: "adapter", keys: ["id"], columns: ["id", "photo_id", "person_id", "x1", "y1", "x2", "y2", "score", "embedding"] },
++  app_stacks: { policy: "adapter", keys: ["app_id"], columns: ["app_id", "template_name", "stack_name", "compose_path", "status", "web_ui_port", "web_ui_url",
++    "tunnel_subdomain", "public_access", "public_rate_limit", "app_data_root", "env_json", "display_name", "icon_url", "installed_at", "updated_at", "is_up_to_date",
++    "last_update_check", "local_digest", "remote_digest"], reset: { last_update_check: "NULL" }, maxBytes: 256 * 1024 },
++  app_health: { policy: "adapter", keys: ["app_id"], columns: ["app_id", "restart_policy", "max_restarts", "window_minutes", "state", "restart_count",
++    "window_started_at", "last_transition_at", "muted_until", "created_at", "updated_at"],
++    reset: { restart_policy: "'no'", state: "'unknown'", restart_count: "0", window_started_at: "NULL", last_transition_at: "NULL", muted_until: "NULL" } },
++} as const;
++export type PortableTable = keyof typeof specs;
++type Spec = { policy: "shared" | "adapter"; keys: readonly string[]; columns: readonly string[]; reset?: Readonly<Record<string, string>>; maxBytes?: number; secretGroups?: readonly { prefix: string; required: boolean }[] };
++type Client = Pick<PoolClient, "query">;
++type Sealer = Pick<Awaited<ReturnType<typeof createSecretSealer>>, "seal">;
++type Opener = Pick<Awaited<ReturnType<typeof createSecretOpener>>, "open">;
++export type PortableTableRow = { keyDigest: string; envelopes: SecretEnvelope[] };
++export type TableSnapshot = { table: PortableTable; rows: number; digest: string };
++const MAX_ROWS = 10_000_000;
++const MAX_ROW_BYTES = 64 * 1024;
++function conflict(): never { throw new ClusterStateError("conflict"); }
++function approved(table: PortableTable): Spec {
++  if (!Object.hasOwn(specs, table)) conflict();
++  const spec = specs[table];
++  if (tableDisposition(table) !== spec.policy) conflict();
++  return spec;
++}
++function rowKeys(raw: unknown, spec: Spec): string[] {
++  if (typeof raw !== "string" || Buffer.byteLength(raw) > (spec.maxBytes ?? MAX_ROW_BYTES)) conflict();
++  const row: unknown = JSON.parse(raw);
++  if (!row || typeof row !== "object" || Array.isArray(row)) conflict();
++  const data = row as Record<string, unknown>;
++  if (Object.keys(data).length !== spec.columns.length || !spec.columns.every(column => Object.hasOwn(data, column))) conflict();
++  return spec.keys.map(key => {
++    const value = data[key];
++    if (typeof value !== "string" || !value.length || Buffer.byteLength(value) > 1024 || value.includes("\0")) conflict();
++    return value;
++  });
++}
++function digestKeys(keys: readonly string[]) {
++  return createHash("sha256").update(JSON.stringify(keys)).digest("hex");
++}
++function label(table: PortableTable, keyDigest: string) { return "portable:" + table + ":" + keyDigest; }
++
++function relative(value: unknown, allowHidden = true) {
++  if (typeof value !== "string" || !value) conflict();
++  const segments = manifestPathSegments(value);
++  if (!allowHidden && segments.some(segment => segment.startsWith("."))) conflict();
++  return segments;
++}
++function checkFilePaths(table: PortableTable, raw: string) {
++  const row = JSON.parse(raw);
++  if (table === "files_favorites") {
++    if (!Array.isArray(row.paths) || row.paths.length > 100 || new Set(row.paths).size !== row.paths.length) conflict();
++    for (const path of row.paths) relative(path);
++  } else if (table === "file_share_links") {
++    if (typeof row.token !== "string" || !/^[A-Za-z0-9_-]{16,64}$/.test(row.token)) conflict();
++    relative(row.path, false);
++  } else if (table === "files_trash_entries") {
++    const parts = relative(row.trash_path);
++    if (parts[0] !== "Trash" || parts.length < 2) conflict();
++    relative(row.original_path);
++  }
++}
++function checkShares(table: PortableTable, raw: string) {
++  const row = JSON.parse(raw);
++  if (table === "files_local_shares") {
++    if (typeof row.share_name !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(row.share_name) ||
++        row.shared_path !== "Shared/" + row.share_name) conflict();
++    const source = relative(row.source_path);
++    if (["Trash", "Network", "Shared", "Removable"].includes(source[0])) conflict();
++  } else if (table === "files_network_shares") {
++    const sanitize = (value: unknown, fallback: string) => {
++      if (typeof value !== "string" || !value.trim() || value.length > 255) conflict();
++      return value.trim().replace(/[^a-zA-Z0-9\-\.\' \(\)_]/g, "").replace(/\s+/g, " ").trim() || fallback;
++    };
++    const parts = relative(row.mount_path);
++    if (parts.length !== 3 || row.mount_path !== "Network/" + sanitize(row.host, "host") + "/" + sanitize(row.share, "share")) conflict();
++  }
++}
++function checkHistory(raw: string) {
++    const row = JSON.parse(raw);
++    relative(row.path, false);
++    if (!historyFolder(row.path) || row.path.length > 1024 || typeof row.payload !== "string" ||
++        !Number.isSafeInteger(row.size_bytes) || !Number.isSafeInteger(row.stored_bytes) ||
++        row.stored_bytes !== Buffer.byteLength(row.payload) + Buffer.byteLength(row.path) + 512) conflict();
++    decodeVersion({ payload: row.payload, sizeBytes: row.size_bytes, digest: row.digest });
++}
++function checkPhotos(table: PortableTable, raw: string) {
++  const row = JSON.parse(raw);
++  if (table === "photos") {
++    const parts = relative(row.path, false);
++    if (parts.length < 2 || parts[0] !== "Pictures") conflict();
++  } else {
++    const vector = table === "photo_faces" ? row.embedding : row.clip;
++    if (!Array.isArray(vector) || !vector.length || vector.length > 8192 || vector.some(value => typeof value !== "number" || !Number.isFinite(value))) conflict();
++    if (table === "photo_faces" && (![row.x1, row.x2, row.y1, row.y2, row.score].every(value => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1) ||
++        row.x1 > row.x2 || row.y1 > row.y2)) conflict();
++  }
++}
++
++function canonicalAbsolute(value: unknown) {
++  if (typeof value !== "string" || !value.startsWith("/") || value === "/" || path.posix.resolve(value) !== value) conflict();
++  manifestPathSegments(value.slice(1));
++}
++function checkStack(raw: string) {
++  const row = JSON.parse(raw);
++  if (row.status !== "installed" && row.status !== "not_installed" && row.status !== "error") conflict();
++  if (row.status !== "not_installed" || row.compose_path !== "") canonicalAbsolute(row.compose_path);
++  if (row.app_data_root !== null) canonicalAbsolute(row.app_data_root);
++  if (!row.env_json || typeof row.env_json !== "object" || Array.isArray(row.env_json) ||
++      (row.web_ui_port !== null && (!Number.isSafeInteger(row.web_ui_port) || row.web_ui_port < 1 || row.web_ui_port > 65535))) conflict();
++}
++export type StackCompatibilityCheck = (stack: {
++  appId: string; stackName: string; composePath: string; appDataRoot: string | null;
++  webUiPort: number | null; webUiUrl: string | null; status: string;
++}) => Promise<void>;
++async function checkStackCompatibility(table: PortableTable, raw: string, verify?: StackCompatibilityCheck) {
++  if (table !== "app_stacks") return;
++  if (!verify) conflict();
++  const row = JSON.parse(raw);
++  // Require proof that the destination can preserve these exact logical paths,
++  // ports, and service URLs. No guessing at compose/env bind-mount rewriting.
++  await verify({ appId: row.app_id, stackName: row.stack_name, composePath: row.compose_path,
++    appDataRoot: row.app_data_root, webUiPort: row.web_ui_port, webUiUrl: row.web_ui_url, status: row.status });
++}
++
++function checkContent(table: PortableTable, raw: string) {
++  switch (table) {
++    case "files_favorites": case "file_share_links": case "files_trash_entries": return checkFilePaths(table, raw);
++    case "files_local_shares": case "files_network_shares": return checkShares(table, raw);
++    case "file_versions": return checkHistory(raw);
++    case "app_stacks": return checkStack(raw);
++    case "photos": case "photo_embeddings": case "photo_faces": return checkPhotos(table, raw);
++  }
++}
++
++/** Caller must validate actual destination photo/thumbnail data and model
++ * compatibility, using authenticated manifest and local model identity. The
++ * adapter cannot infer that from DB rows. No implicit success or reset of
++ * embeddings/face identities, which could lose existing album/grouping data. */
++export type PhotoCompatibilityCheck = (request:
++  { kind: "photo"; id: string; path: string; thumbnail: boolean; missing: boolean } |
++  { kind: "model"; vector: "face" | "clip"; dimensions: number }) => Promise<void>;
++async function checkPhotoCompatibility(table: PortableTable, raw: string, verify?: PhotoCompatibilityCheck) {
++  if (table !== "photos" && table !== "photo_embeddings" && table !== "photo_faces") return;
++  if (!verify) conflict();
++  const row = JSON.parse(raw);
++  if (table === "photos") await verify({ kind: "photo", id: row.id, path: row.path, thumbnail: row.has_thumb, missing: row.missing_since !== null });
++  else await verify({ kind: "model", vector: table === "photo_faces" ? "face" : "clip", dimensions: (table === "photo_faces" ? row.embedding : row.clip).length });
++}
++
++function sealChunks(sealer: Sealer, base: string, raw: string): SecretEnvelope[] {
++  const source = Buffer.from(raw, "utf8");
++  const envelopes: SecretEnvelope[] = [];
++  for (let offset = 0; offset < source.length;) {
++    let end = Math.min(offset + MAX_ROW_BYTES, source.length);
++    // Keep UTF-8 codepoints intact without base64 expansion or unbounded buffering.
++    while (end < source.length && (source[end] & 0xc0) === 0x80) end--;
++    envelopes.push(sealer.seal(base + ":" + envelopes.length, source.subarray(offset, end).toString("utf8")));
++    offset = end;
++  }
++  return envelopes;
++}
++function openChunks(opener: Opener, base: string, record: PortableTableRow, spec: Spec): string {
++  const limit = spec.maxBytes ?? MAX_ROW_BYTES;
++  if (!Array.isArray(record.envelopes) || !record.envelopes.length || record.envelopes.length > Math.ceil(limit / (MAX_ROW_BYTES - 3))) conflict();
++  let raw = "", size = 0;
++  for (const [index, envelope] of record.envelopes.entries()) {
++    const part = opener.open(base + ":" + index, envelope);
++    size += Buffer.byteLength(part);
++    if (!part.length || size > limit) conflict();
++    raw += part;
++  }
++  return raw;
++}
++// Only credential-specific schemas without arbitrary-precision numeric
++// values undergo JSON reserialization. Other rows preserve exact SQL JSON.
++function rewrap(raw: string, spec: Spec, direction: "export" | "restore") {
++  if (!spec.secretGroups) return raw;
++  const row = JSON.parse(raw) as Record<string, unknown>;
++  for (const { prefix, required } of spec.secretGroups) {
++    const c = prefix + "_ciphertext", i = prefix + "_iv", t = prefix + "_tag";
++    const cipher = row[c], iv = row[i], tag = row[t];
++    if (cipher === null && iv === null && tag === null && !required) continue;
++    if (typeof cipher !== "string" || !cipher.length) conflict();
++    if (direction === "export") {
++      if (typeof iv !== "string" || !iv.length || typeof tag !== "string" || !tag.length) conflict();
++      const plain = decryptSecret({ ciphertext: cipher, iv, tag });
++      if (!plain || Buffer.byteLength(plain) > 16 * 1024) conflict();
++      row[c] = plain; row[i] = null; row[t] = null;
++    } else {
++      if (iv !== null || tag !== null || Buffer.byteLength(cipher) > 16 * 1024) conflict();
++      const encoded = encryptSecret(cipher);
++      row[c] = encoded.ciphertext; row[i] = encoded.iv; row[t] = encoded.tag;
++    }
++  }
++  return JSON.stringify(row);
++}
++function ordered(previous: string[] | undefined, current: string[]) {
++  if (!previous) return;
++  for (let i = 0; i < current.length; i++) {
++    const cmp = Buffer.compare(Buffer.from(previous[i]), Buffer.from(current[i]));
++    if (cmp < 0) return;
++    if (cmp > 0) conflict();
++  }
++  conflict();
++}
++function hashFor(table: PortableTable) {
++  return createHash("sha256").update(JSON.stringify(["homeio-ha-portable-table-v3", table]) + "\n");
++}
++function recordBytes(record: PortableTableRow) { return JSON.stringify([record.keyDigest, record.envelopes]) + "\n"; }
++
++/** Explicit reviewed data-table allowlist only. One bounded PostgreSQL cursor within
++ * the common read-only snapshot, fixed SQL identifiers from the local spec.
++ * Preserve raw JSON text (including arbitrary-precision JSON numeric values).
++ */
++export async function exportPortableTable(options: {
++  client: Client; table: PortableTable; sealer: Sealer; signal: AbortSignal;
++  emit: (row: PortableTableRow) => Promise<void>;
++}): Promise<TableSnapshot> {
++  const { client, table, sealer, signal, emit } = options;
++  try {
++    const spec = approved(table);
++    await transactionMode(client, true);
++    const columns = spec.columns.join(", ");
++    const order = spec.keys.map(key => key + ' COLLATE "C"').join(", ");
++    await client.query(`DECLARE homeio_ha_shared_cursor NO SCROLL CURSOR FOR
++      SELECT CASE WHEN octet_length(to_jsonb(r)::text) <= ${spec.maxBytes ?? MAX_ROW_BYTES} THEN to_jsonb(r)::text END AS row
++      FROM (SELECT ${columns} FROM public.${table}) r ORDER BY ${order}`);
++    const hash = hashFor(table);
++    let previous: string[] | undefined, rows = 0;
++    for (;;) {
++      signal.throwIfAborted();
++      const page = await client.query<{ row: string | null }>(`FETCH FORWARD ${spec.maxBytes ? 8 : 64} FROM homeio_ha_shared_cursor`);
++      if (!page.rows.length) break;
++      for (const item of page.rows) {
++        signal.throwIfAborted();
++        const keys = rowKeys(item.row, spec);
++        ordered(previous, keys);
++        if (++rows > MAX_ROWS) conflict();
++        checkContent(table, item.row!);
++        const keyDigest = digestKeys(keys);
++        const record = { keyDigest, envelopes: sealChunks(sealer, label(table, keyDigest), rewrap(item.row!, spec, "export")) };
++        hash.update(recordBytes(record));
++        await emit(record);
++        previous = keys;
++      }
++    }
++    await client.query("CLOSE homeio_ha_shared_cursor");
++    return { table, rows, digest: hash.digest("hex") };
++  } catch { return conflict(); } // Caller rolls back common source snapshot on failure.
++}
++
++/** Exact reviewed columns; insert into an empty, marked staging table only.
++ * Existing FK constraints enforce dependency order, not disabled triggers.
++ * Templates and notices remain inert, MCP last-use cleared; scheduled jobs
++ * and auto-heal stay disabled until the separately fenced activation plan
++ * reconciles their desired state from the authenticated sealed snapshot.
++ * Any failed row/digest rolls back the complete staging transaction.
++ */
++export async function restorePortableTable(options: {
++  client: Client; table: PortableTable; checkpointId: string; localNonce: string; opener: Opener;
++  records: AsyncIterable<PortableTableRow>; expected: TableSnapshot; signal: AbortSignal;
++  verifyPhotoCompatibility?: PhotoCompatibilityCheck; verifyStackCompatibility?: StackCompatibilityCheck;
++}) {
++  const { client, table, checkpointId, localNonce, opener, records, expected, signal } = options;
++  try {
++    const spec = approved(table);
++    if (expected.table !== table || !Number.isSafeInteger(expected.rows) || expected.rows < 0 ||
++        expected.rows > MAX_ROWS || !/^[a-f0-9]{64}$/.test(expected.digest)) conflict();
++    await assertStagingDatabase(client, checkpointId, localNonce);
++    if ((await client.query(`SELECT 1 FROM public.${table} LIMIT 1`)).rows.length) conflict();
++    const columns = spec.columns.join(", ");
++    const projection = spec.columns.map(column => spec.reset?.[column] ?? column).join(", ");
++    const hash = hashFor(table);
++    let previous: string[] | undefined, rows = 0;
++    for await (const record of records) {
++      signal.throwIfAborted();
++      if (typeof record.keyDigest !== "string" || !/^[a-f0-9]{64}$/.test(record.keyDigest)) conflict();
++      const raw = openChunks(opener, label(table, record.keyDigest), record, spec);
++      const keys = rowKeys(raw, spec);
++      if (digestKeys(keys) !== record.keyDigest) conflict();
++      checkContent(table, raw);
++      await checkPhotoCompatibility(table, raw, options.verifyPhotoCompatibility);
++      await checkStackCompatibility(table, raw, options.verifyStackCompatibility);
++      ordered(previous, keys);
++      if (++rows > expected.rows) conflict();
++      hash.update(recordBytes(record));
++      await client.query(`INSERT INTO public.${table} (${columns}) SELECT ${projection}
++        FROM jsonb_populate_record(NULL::public.${table}, $1::jsonb)`, [rewrap(raw, spec, "restore")]);
++      previous = keys;
++    }
++    signal.throwIfAborted();
++    if (rows !== expected.rows || hash.digest("hex") !== expected.digest) conflict();
++    return expected;
++  } catch {
++    await client.query("ROLLBACK").catch(() => undefined);
++    return conflict();
++  }
++}
+diff --git a/lib/server/modules/ha/secret-envelope.ts b/lib/server/modules/ha/secret-envelope.ts
+index f7129e5..e2248f0 100644
+--- a/lib/server/modules/ha/secret-envelope.ts
++++ b/lib/server/modules/ha/secret-envelope.ts
+@@ -1,8 +1,11 @@
+ import "server-only";
+ 
+-import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync,
++import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync,
+   hkdfSync, randomBytes, sign, verify, X509Certificate, type KeyObject } from "node:crypto";
+ import { z } from "zod";
++import { join } from "node:path";
++import { LocalRecordStore } from "./local-record";
++import { openManagedDirectory } from "./storage-measure";
+ import { checkpointScopeSchema, type CheckpointScope } from "./replica-manifest";
+ import { readOperationalContext, type OperationalStatusContext } from "./operational-status";
+ import { ClusterStateError } from "./state";
+@@ -18,15 +21,15 @@ const offerSchema = z.strictObject({
+   expiresAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+   signature: signatureSchema,
+ });
+-const headerSchema = z.strictObject({ recipientOfferDigest: digest, sourcePublicKey: publicKeySchema });
+-const envelopeSchema = z.strictObject({
++export const secretTransferHeaderSchema = z.strictObject({ recipientOfferDigest: digest, sourcePublicKey: publicKeySchema });
++export const secretEnvelopeSchema = z.strictObject({
+   nonce: z.string().regex(/^[A-Za-z0-9_-]{16}$/),
+   ciphertext: z.string().regex(/^[A-Za-z0-9_-]+$/).max(Math.ceil(MAX_SECRET_BYTES / 3) * 4),
+   tag: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
+ });
+ export type RecipientKeyOffer = z.infer<typeof offerSchema>;
+-export type SecretTransferHeader = z.infer<typeof headerSchema>;
+-export type SecretEnvelope = z.infer<typeof envelopeSchema>;
++export type SecretTransferHeader = z.infer<typeof secretTransferHeaderSchema>;
++export type SecretEnvelope = z.infer<typeof secretEnvelopeSchema>;
+ type RecipientSession = { offer: RecipientKeyOffer; privateKey: KeyObject };
+ 
+ function invalid(): never { throw new ClusterStateError("conflict"); }
+@@ -79,6 +82,89 @@ export async function createRecipientKeyOffer(context: OperationalStatusContext,
+   return { offer, privateKey: keys.privateKey };
+ }
+ 
++const persistedRecipientSchema = z.strictObject({
++  version: z.literal(1), offer: offerSchema,
++  nonce: z.string().regex(/^[A-Za-z0-9_-]{16}$/),
++  wrapped: z.string().regex(/^[A-Za-z0-9_-]{64}$/),
++  tag: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
++});
++type PersistedRecipient = z.infer<typeof persistedRecipientSchema>;
++function wrapKey(context: OperationalStatusContext, offer: RecipientKeyOffer) {
++  const identity = createPrivateKey(context.local.privateKey).export({ type: "pkcs8", format: "der" });
++  try {
++    return Buffer.from(hkdfSync("sha256", identity, Buffer.from(offerDigest(offer), "hex"), "homeio local HA recipient key v1", 32));
++  } finally { identity.fill(0); }
++}
++function wrapRecipient(context: OperationalStatusContext, session: RecipientSession): PersistedRecipient {
++  const key = wrapKey(context, session.offer);
++  const plain = session.privateKey.export({ type: "pkcs8", format: "der" });
++  try {
++    if (plain.length !== 48) invalid();
++    const nonce = randomBytes(12), cipher = createCipheriv("aes-256-gcm", key, nonce);
++    cipher.setAAD(payload(session.offer));
++    const wrapped = Buffer.concat([cipher.update(plain), cipher.final()]);
++    return persistedRecipientSchema.parse({ version: 1, offer: session.offer, nonce: nonce.toString("base64url"),
++      wrapped: wrapped.toString("base64url"), tag: cipher.getAuthTag().toString("base64url") });
++  } finally { key.fill(0); plain.fill(0); }
++}
++function unwrapRecipient(context: OperationalStatusContext, record: PersistedRecipient, scope: CheckpointScope): RecipientSession {
++  const { offer } = record;
++  if (JSON.stringify(offer.scope) !== JSON.stringify(scope) ||
++      !verify(null, payload(offer), new X509Certificate(context.local.certificate).publicKey, exactDecode(offer.signature, 64))) invalid();
++  const key = wrapKey(context, offer);
++  try {
++    const decipher = createDecipheriv("aes-256-gcm", key, exactDecode(record.nonce, 12));
++    decipher.setAAD(payload(offer));
++    decipher.setAuthTag(exactDecode(record.tag, 16));
++    const plain = Buffer.concat([decipher.update(exactDecode(record.wrapped, 48)), decipher.final()]);
++    try {
++      const privateKey = createPrivateKey({ key: plain, format: "der", type: "pkcs8" });
++      if (privateKey.asymmetricKeyType !== "x25519" || publicBytes(createPublicKey(privateKey)) !== offer.publicKey) invalid();
++      return { offer, privateKey };
++    } finally { plain.fill(0); }
++  } finally { key.fill(0); }
++}
++async function recipientStore(root: string, scope: CheckpointScope) {
++  const parent = await openManagedDirectory(root);
++  try {
++    const info = await parent.stat();
++    if ((info.mode & 0o077) !== 0 || (process.getuid && info.uid !== process.getuid())) invalid();
++  } finally { await parent.close(); }
++  return new LocalRecordStore(join(root, scope.checkpointId), "recipient-key.json",
++    (value: unknown) => parse(persistedRecipientSchema, value));
++}
++
++/** Persist a single offer/key per checkpoint under the receiver's private,
++ * excluded local HA metadata root. A crash never rotates an existing key.
++ * Expiration blocks new admission; a previously admitted bundle can still
++ * be opened. Never send the wrapped key or private key in an RPC response.
++ */
++export async function durableRecipientOffer(context: OperationalStatusContext, root: string, scopeInput: CheckpointScope) {
++  try {
++    const scope = parse(checkpointScopeSchema, scopeInput);
++    await peerFor(context, scope, false);
++    const store = await recipientStore(root, scope);
++    const record = await store.initialize(async () => wrapRecipient(context, await createRecipientKeyOffer(context, scope)));
++    const session = unwrapRecipient(context, record, scope);
++    if (session.offer.expiresAt <= Date.now()) invalid();
++    await peerFor(context, scope, false);
++    return session.offer;
++  } catch { return invalid(); }
++}
++
++/** Reopen an already admitted checkpoint after a restart. The source
++ * header must still come from the independently authenticated bundle.
++ * Missing/corrupt key, host identity change and revoked membership fail
++ * closed; the coordinator must request a fresh checkpoint. */
++export async function durableRecipientOpener(context: OperationalStatusContext, root: string, scopeInput: CheckpointScope, header: unknown) {
++  try {
++    const scope = parse(checkpointScopeSchema, scopeInput);
++    await peerFor(context, scope, false);
++    const session = unwrapRecipient(context, await (await recipientStore(root, scope)).load(), scope);
++    return await createSecretOpener(context, session, header);
++  } catch { return invalid(); }
++}
++
+ function derive(privateKey: KeyObject, remote: KeyObject, header: SecretTransferHeader, offer: RecipientKeyOffer) {
+   const shared = diffieHellman({ privateKey, publicKey: remote });
+   try {
+@@ -110,11 +196,11 @@ export async function createSecretSealer(context: OperationalStatusContext, offe
+         offer.expiresAt - offer.issuedAt > OFFER_MS ||
+         !verify(null, payload(offer), new X509Certificate(peer.certificate).publicKey, exactDecode(offer.signature, 64))) invalid();
+     const keys = generateKeyPairSync("x25519");
+-    const header = parse(headerSchema, { recipientOfferDigest: offerDigest(offer), sourcePublicKey: publicBytes(keys.publicKey) });
++    const header = parse(secretTransferHeaderSchema, { recipientOfferDigest: offerDigest(offer), sourcePublicKey: publicBytes(keys.publicKey) });
+     const key = derive(keys.privateKey, publicKey(offer.publicKey), header, offer);
+     let destroyed = false;
+     return {
+-      header,
++      header, scope: offer.scope,
+       seal(label: string, plaintext: string): SecretEnvelope {
+         if (destroyed || typeof plaintext !== "string" || !plaintext.length || Buffer.byteLength(plaintext) > MAX_SECRET_BYTES) invalid();
+         const nonce = randomBytes(12);
+@@ -138,17 +224,18 @@ export async function createSecretOpener(context: OperationalStatusContext, sess
+   try {
+     const offer = parse(offerSchema, session.offer);
+     await peerFor(context, offer.scope, false);
+-    const header = parse(headerSchema, headerInput);
++    const header = parse(secretTransferHeaderSchema, headerInput);
+     if (header.recipientOfferDigest !== offerDigest(offer) ||
+         publicBytes(createPublicKey(session.privateKey)) !== offer.publicKey ||
+         !verify(null, payload(offer), new X509Certificate(context.local.certificate).publicKey, exactDecode(offer.signature, 64))) invalid();
+     const key = derive(session.privateKey, publicKey(header.sourcePublicKey), header, offer);
+     let destroyed = false;
+     return {
++      header, scope: offer.scope,
+       open(label: string, input: unknown): string {
+         try {
+           if (destroyed) invalid();
+-          const envelope = parse(envelopeSchema, input);
++          const envelope = parse(secretEnvelopeSchema, input);
+           const data = exactDecode(envelope.ciphertext);
+           if (!data.length || data.length > MAX_SECRET_BYTES) invalid();
+           const decipher = createDecipheriv("aes-256-gcm", key, exactDecode(envelope.nonce, 12));
