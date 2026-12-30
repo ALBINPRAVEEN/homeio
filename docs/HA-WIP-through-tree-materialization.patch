@@ -1,0 +1,509 @@
+diff --git a/Dockerfile b/Dockerfile
+index 58e9be6..6d13652 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -65,7 +65,7 @@ ENV UV_THREADPOOL_SIZE=64
+ # openssl libraries at the version that was current when the tag was built.
+ # The docker-cli floor (CVE-2024-7594) also changes this line, so CI's layer cache cannot serve an older one.
+ RUN apk upgrade --no-cache && \
+-    apk add --no-cache git zip unzip 'docker-cli>=29.10.2-r0' docker-cli-compose lsblk bash libheif-tools && \
++    apk add --no-cache git zip unzip 'docker-cli>=29.10.2-r0' docker-cli-compose lsblk bash libheif-tools python3 && \
+     mkdir -p /DATA
+ 
+ # Nothing here runs npm: the entrypoint execs node directly, and the one feature
+@@ -101,6 +101,9 @@ RUN for dir in node_modules/@lydell/node-pty-linux-*; do \
+       mkdir -p "$dir/build/Release" && cp /tmp/pty.node "$dir/build/Release/pty.node"; \
+     done && rm /tmp/pty.node
+ 
++# Narrow on-demand HA filesystem helpers; no other installer scripts.
++COPY --from=builder /app/scripts/ha-file-inventory.py /app/scripts/ha-materialize.py ./scripts/
++
+ # Versioned migrations, applied by dist-server/scripts/db-migrate.js at start-up
+ COPY --from=builder /app/drizzle ./drizzle
+ 
+diff --git a/docs/HA-PROGRESS.md b/docs/HA-PROGRESS.md
+index d515e60..dbf4cc6 100644
+--- a/docs/HA-PROGRESS.md
++++ b/docs/HA-PROGRESS.md
+@@ -227,3 +227,7 @@ Repository instructions read (AGENTS.md, doc/contributing.md, doc/conventions.md
+ ## Phase 7m — native isolated PostgreSQL stage provisioning
+ - Create a checkpoint-specific DB against trusted local PostgreSQL connection configuration only, use actual shipped migrations, compare exact catalog, copy ONLY node-local singleton settings from local install, generate and persist marker/nonce with durable local creation record. Existing/incomplete stage cannot be overwritten; reopening checks local ready record, matching catalog and marker. No DROP, live DB switch or ownership change. Requires local role CREATE DATABASE privilege, which must be checked during admission; stale stages need explicit recovery/retention.
+ - Actual PG 7/7 passed using the new provisioner rather than test-only marker setup (separate source, local target settings DB and fresh isolated staging DB); duplicate creation rejected, reopen and nonce verified, target settings preserved, all prior end-to-end bundle rollback/retry tests green. Targeted lint/typecheck passed.
++
++## Phase 7n — zero-copy restored trees and multi-dataset transfer
++- Authenticated received objects reconstruct into an empty private same-mount sibling tree, verifying canonical signed manifest, every object SHA-256, identity, size, and ordinary Unix ownership/mode/nanosecond mtime. Descriptor-anchored directories, no symlink traversal, no arbitrary destination, no overwrite. Link/no-replace and unlink moves the object without allocating a second copy; failures leave an uncommitted tree. Directory fsync batched at subtree completion, bounded memory, on-demand low-priority Python helper. Docker runtime now packages the two narrow helpers and Python3; actual Docker image still needs build/runtime testing.
++- One pinned mTLS listener serves exactly the same approved checkpoint's datasets, only one stream active; rechecks supplied quiescence proof at the source resource gate. Real loopback tests 7/7 passed, including same-inode reconstruction, exact metadata, changed object rejection, multiple datasets and lost quiescence; ESLint/typecheck passed. Test quiescence callback is a fixture, not real Docker fencing. Phase 7j–m normal hook 2505 passed (3 opt-in real PG separately passed), full build/server build passed and committed 5fe6fbf03c7b78f4f0bcb79bab6d2a6f0c96b8bd.
+diff --git a/lib/server/modules/ha/__tests__/replica-transport.test.ts b/lib/server/modules/ha/__tests__/replica-transport.test.ts
+index 90f65fb..5bd8c37 100644
+--- a/lib/server/modules/ha/__tests__/replica-transport.test.ts
++++ b/lib/server/modules/ha/__tests__/replica-transport.test.ts
+@@ -1,5 +1,5 @@
+ import { randomUUID } from "node:crypto";
+-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
++import { mkdtemp, mkdir, readFile, writeFile, rm, stat, readdir } from "node:fs/promises";
+ import { createServer } from "node:net";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+@@ -12,10 +12,11 @@ import { type ManifestScope } from "../replica-manifest";
+ import { assembleCheckpointSet } from "../checkpoint-set";
+ import { createCheckpointReceipt } from "../checkpoint-receipt";
+ import { type DatasetOffer } from "../dataset-stream";
+-import { startReplicaDatasetListener, fetchReplicaDataset } from "../replica-transport";
++import { startReplicaDatasetListener, startReplicaCheckpointListener, fetchReplicaDataset } from "../replica-transport";
+ import { inspectManagedRoot } from "../storage-measure";
+ import { consumeSourceInventory } from "../source-inventory";
+ import { runHaInventory } from "@/lib/server/platform/ha-inventory";
++import { materializeReplicaTree } from "../materialize-tree";
+ import { ReplicationBudget } from "../resource-budget";
+ 
+ let certRoot: string, root: string, a: NodeIdentity, b: NodeIdentity;
+@@ -100,6 +101,75 @@ describe("HA private authenticated dataset transport", () => {
+     expect(actual).toEqual(offer.summary);
+   });
+ 
++  it("materializes an authenticated dataset without a second file allocation", async () => {
++    const options = await setup();
++    await fetchReplicaDataset(options);
++    const materializedPath = join(root, "materialized");
++    await mkdir(materializedPath, { mode: 0o700 });
++    const materialized = await inspectManagedRoot(materializedPath);
++    let originalInode = 0n;
++    await consumeSourceInventory({ spool: dst, scope: offer.scope, maxSpoolBytes: offer.maxSpoolBytes, signal: signal(),
++      onEntry: async (entry, descriptor) => {
++        if (descriptor && entry.path === "nested/data") originalInode = (await stat(join(dst.path, "file-" + descriptor.id), { bigint: true })).ino;
++      },
++    });
++    expect(await materializeReplicaTree({ received: dst, target: materialized, offer, rate: limits.bytesPerSecond, signal: signal() })).toEqual(offer.summary);
++    expect(await readFile(join(materializedPath, "nested/data"))).toEqual(data);
++    expect(await readFile(join(materializedPath, "empty"))).toEqual(Buffer.alloc(0));
++    expect(await readdir(dst.path)).toEqual(["manifest.ndjson"]);
++    const actual = await stat(join(materializedPath, "nested/data"), { bigint: true });
++    const original = await stat(join(src.path, "nested/data"), { bigint: true });
++    expect(actual.ino).toBe(originalInode);
++    expect(actual.nlink).toBe(1n);
++    expect([actual.mode, actual.uid, actual.gid, actual.mtimeNs]).toEqual([original.mode, original.uid, original.gid, original.mtimeNs]);
++    expect((await stat(materializedPath, { bigint: true })).mtimeNs).toBe((await stat(src.path, { bigint: true })).mtimeNs);
++    await expect(materializeReplicaTree({ received: dst, target: materialized, offer, rate: limits.bytesPerSecond, signal: signal() })).rejects.toThrow();
++  });
++
++  it("blocks a changed received object before publishing any checkpoint", async () => {
++    const options = await setup();
++    await fetchReplicaDataset(options);
++    await consumeSourceInventory({ spool: dst, scope: offer.scope, maxSpoolBytes: offer.maxSpoolBytes, signal: signal(),
++      onEntry: async (entry, descriptor) => {
++        if (descriptor && entry.path === "nested/data") await writeFile(join(dst.path, "file-" + descriptor.id), Buffer.alloc(data.length, 9));
++      },
++    });
++    const materializedPath = join(root, "materialized");
++    await mkdir(materializedPath, { mode: 0o700 });
++    await expect(materializeReplicaTree({ received: dst, target: await inspectManagedRoot(materializedPath), offer,
++      rate: limits.bytesPerSecond, signal: signal() })).rejects.toThrow();
++    await expect(readFile(join(materializedPath, "nested/data"))).rejects.toMatchObject({ code: "ENOENT" });
++  });
++
++  it("serves two datasets on one listener and rejects loss of quiescence", async () => {
++    for (const dir of ["db-src","db-manifest","db-target"]) await mkdir(join(root, dir), { mode: 0o700 });
++    await writeFile(join(root, "db-src", "bundle.json"), "synthetic sealed bundle fixture");
++    const dbSource = await inspectManagedRoot(join(root, "db-src"));
++    const dbSpool = await inspectManagedRoot(join(root, "db-manifest"));
++    const dbTarget = await inspectManagedRoot(join(root, "db-target"));
++    const { datasetId: _dataset, ...scope } = offer.scope;
++    const dbScope = { ...scope, datasetId: "db" };
++    await runHaInventory(dbSource, dbSpool, limits, signal());
++    const dbOffer = { scope: dbScope, summary: await consumeSourceInventory({ spool: dbSpool, scope: dbScope, signal: signal(), maxSpoolBytes: limits.spoolBytes }), maxSpoolBytes: limits.spoolBytes };
++    const set = assembleCheckpointSet({ scope, homeioDatabaseDatasetId: "db", expectedDatasets: [
++      { datasetId: "files", kind: "files", consistency: "quiesced" },
++      { datasetId: "db", kind: "database-checkpoint", consistency: "logical-dump" },
++    ], manifests: [offer, dbOffer].map(({ scope, summary }) => ({ scope, summary })) });
++    const receipt = await createCheckpointReceipt(source, set, expected.planDigest);
++    const endpoint = { host: "127.0.0.1", port: await port() };
++    let quiesced = true;
++    close = (await startReplicaCheckpointListener({ ...source, endpoint, datasets: [
++      { root: src, spool, offer }, { root: dbSource, spool: dbSpool, offer: dbOffer },
++    ], budget: budget(), signal: signal(), assertQuiesced: async () => { if (!quiesced) throw new Error("workload active"); } })).close;
++    const common = { ...target, endpoint, budget: budget(), receipt, expected, signal: signal(), checkCapacity: async () => {} };
++    expect(await fetchReplicaDataset({ ...common, directory: dst, offer })).toEqual(offer.summary);
++    quiesced = false;
++    await expect(fetchReplicaDataset({ ...common, directory: dbTarget, offer: dbOffer })).rejects.toThrow();
++    await expect(readFile(join(dbTarget.path, "manifest.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
++    quiesced = true;
++    expect(await fetchReplicaDataset({ ...common, directory: dbTarget, offer: dbOffer })).toEqual(dbOffer.summary);
++  });
++
+   it("rejects revoked target trust and never publishes a target manifest", async () => {
+     const options = await setup();
+     primaryTrust = [];
+diff --git a/lib/server/modules/ha/materialize-tree.ts b/lib/server/modules/ha/materialize-tree.ts
+new file mode 100644
+index 0000000..7d456fa
+--- /dev/null
++++ b/lib/server/modules/ha/materialize-tree.ts
+@@ -0,0 +1,36 @@
++import "server-only";
++
++import { runHaMaterialize } from "@/lib/server/platform/ha-inventory";
++import { type inspectManagedRoot } from "./storage-measure";
++import { consumeSourceInventory, recheckInventoryRoot } from "./source-inventory";
++import { validateDatasetOffer, type DatasetOffer } from "./dataset-stream";
++import { ClusterStateError } from "./state";
++
++type Root = Awaited<ReturnType<typeof inspectManagedRoot>>;
++
++/** Rebuild a fully authenticated received dataset under an empty private
++ * checkpoint parent on the same mount. The helper verifies every object's
++ * hash as it moves it, restores exact ordinary Linux metadata, and verifies
++ * the signed manifest total. No production path or implicit activation.
++ * A failed attempt leaves a quarantined, incomplete tree for recovery.
++ */
++export async function materializeReplicaTree(options: {
++  received: Root; target: Root; offer: DatasetOffer; rate: number; signal: AbortSignal;
++}) {
++  const { received, target, signal, rate } = options;
++  const offer = validateDatasetOffer(options.offer);
++  if (received.filesystemId !== target.filesystemId || received.mountId !== target.mountId ||
++      received.inode === target.inode || !Number.isSafeInteger(rate) || rate < 65536 || rate > 128 * 1024 * 1024) {
++    throw new ClusterStateError("conflict");
++  }
++  // Parse the canonical manifest and exact approved summary before writes.
++  const summary = await consumeSourceInventory({ spool: received, scope: offer.scope,
++    maxSpoolBytes: offer.maxSpoolBytes, signal });
++  if (JSON.stringify(summary) !== JSON.stringify(offer.summary)) throw new ClusterStateError("conflict");
++  await recheckInventoryRoot(target);
++  await runHaMaterialize(received, target, JSON.stringify(offer.scope), JSON.stringify(offer.summary),
++    offer.maxSpoolBytes, rate, signal);
++  await recheckInventoryRoot(target);
++  await recheckInventoryRoot(received);
++  return summary;
++}
+diff --git a/lib/server/modules/ha/replica-transport.ts b/lib/server/modules/ha/replica-transport.ts
+index 7f33303..97fc9a9 100644
+--- a/lib/server/modules/ha/replica-transport.ts
++++ b/lib/server/modules/ha/replica-transport.ts
+@@ -53,19 +53,35 @@ function denied(res: ServerResponse, code = 409) {
+   res.end();
+ }
+ 
+-/** Explicit, read-only, single-dataset private mTLS source. No remote path
+- * parameters, generic RPC, implicit activation, or workload mutation. Only
+- * a locally approved source/spool/offer and current target may participate.
+- * The coordinator holds the source quiescence and durable operation guard.
+- */
+-export async function startReplicaDatasetListener(options: OperationalStatusContext & {
+-  endpoint: PrivateEndpoint; root: Root; spool: Root; offer: DatasetOffer;
+-  budget: ReplicationBudget; signal: AbortSignal;
+-}) {
++type DatasetSource = { root: Root; spool: Root; offer: DatasetOffer };
++type SourceContext = OperationalStatusContext & {
++  endpoint: PrivateEndpoint; budget: ReplicationBudget; signal: AbortSignal;
++  assertQuiesced?: () => Promise<void>;
++};
++
++/** Single listener, one active stream, all datasets belong to the same
++ * locally approved checkpoint. No extra listening port per dataset. */
++export async function startReplicaCheckpointListener(options: SourceContext & { datasets: readonly DatasetSource[] }) {
+   const endpoint = assertLocalPrivateEndpoint(options.endpoint);
+-  const offer = validateDatasetOffer(options.offer);
++  if (!options.datasets.length || options.datasets.length > 512) reject();
+   const initial = await readOperationalContext(options);
+-  const intended = checkScope(initial, offer, true);
++  const offers = new Map<string, DatasetSource>();
++  let checkpoint: string | undefined, intended: ReturnType<typeof checkScope> | undefined;
++  const ids = new Set<string>();
++  for (const dataset of options.datasets) {
++    const offer = validateDatasetOffer(dataset.offer);
++    const { datasetId, ...scope } = offer.scope;
++    const key = JSON.stringify(scope);
++    const peer = checkScope(initial, offer, true);
++    if ((checkpoint !== undefined && checkpoint !== key) ||
++        (intended && intended.pin !== peer.pin) || ids.has(datasetId)) reject();
++    checkpoint = key;
++    intended = peer;
++    ids.add(datasetId);
++    offers.set(offerPath(offer), { ...dataset, offer });
++  }
++  if (!intended) reject();
++  await options.assertQuiesced?.();
+   options.signal.throwIfAborted();
+   const sockets = new Set<Duplex>();
+   const controller = new AbortController();
+@@ -77,12 +93,13 @@ export async function startReplicaDatasetListener(options: OperationalStatusCont
+     handshakeTimeout: 5000, headersTimeout: 5000, requestTimeout: IDLE_MS,
+     connectionsCheckingInterval: 1000, keepAliveTimeout: 1000,
+   }, (req, res) => {
+-    if (req.method !== "GET" || req.url !== offerPath(offer) ||
++    const selected = offers.get(req.url ?? "");
++    if (req.method !== "GET" || !selected ||
+         req.headers["content-length"] !== undefined || req.headers["transfer-encoding"] !== undefined) {
+       denied(res, 404); return;
+     }
+     if (active || signal.aborted) { denied(res, 429); return; }
+-    const operation = serveDataset(req, res, options, offer, initial, signal);
++    const operation = serveDataset(req, res, { ...options, root: selected.root, spool: selected.spool }, selected.offer, initial, signal);
+     active = operation;
+     void operation.then(() => { if (active === operation) active = undefined; }, () => { if (active === operation) active = undefined; res.destroy(); });
+   });
+@@ -127,8 +144,13 @@ export async function startReplicaDatasetListener(options: OperationalStatusCont
+   }
+ }
+ 
++/** Compatibility wrapper: one explicitly selected dataset. */
++export function startReplicaDatasetListener(options: SourceContext & DatasetSource) {
++  return startReplicaCheckpointListener({ ...options, datasets: [{ root: options.root, spool: options.spool, offer: options.offer }] });
++}
++
+ async function serveDataset(req: IncomingMessage, res: ServerResponse,
+-  options: OperationalStatusContext & { root: Root; spool: Root; budget: ReplicationBudget },
++  options: OperationalStatusContext & { root: Root; spool: Root; budget: ReplicationBudget; assertQuiesced?: () => Promise<void> },
+   offer: DatasetOffer, initial: Context, parent: AbortSignal): Promise<void> {
+   const stopped = new AbortController();
+   const signal = AbortSignal.any([parent, stopped.signal]);
+@@ -139,6 +161,7 @@ async function serveDataset(req: IncomingMessage, res: ServerResponse,
+   parent.addEventListener("abort", destroy, { once: true });
+   const check = async () => {
+     signal.throwIfAborted();
++    await options.assertQuiesced?.();
+     const fresh = await reauthorize(options, offer, initial, true);
+     if (authenticatedPeer(req.socket as TLSSocket, fresh.trust).nodeId !== offer.scope.targetNodeId) reject();
+   };
+diff --git a/lib/server/platform/ha-inventory.ts b/lib/server/platform/ha-inventory.ts
+index 306c7de..c8c5c88 100644
+--- a/lib/server/platform/ha-inventory.ts
++++ b/lib/server/platform/ha-inventory.ts
+@@ -17,6 +17,18 @@ export async function runHaInventory(source: InventoryRoot, output: InventoryRoo
+     source.path, output.path, source.filesystemId, source.inode, source.mountId,
+     output.filesystemId, output.inode, output.mountId,
+     ...[limits.entries, limits.spoolBytes, limits.bytesPerSecond, limits.children, limits.reserveBytes].map(String)];
++  await runHelper(args, signal);
++}
++
++/** Same-mount, zero-copy reconstruction under a private checkpoint root. */
++export async function runHaMaterialize(source: InventoryRoot, target: InventoryRoot, scope: string, summary: string, maxSpoolBytes: number, rate: number, signal: AbortSignal) {
++  await runHelper(["-I", path.resolve(process.cwd(), "scripts/ha-materialize.py"), source.path, target.path,
++    source.filesystemId, source.inode, source.mountId, target.filesystemId, target.inode, target.mountId,
++    scope, summary, String(maxSpoolBytes), String(rate)], signal);
++}
++
++async function runHelper(args: string[], signal: AbortSignal) {
++  signal.throwIfAborted();
+   await new Promise<void>((resolve, reject) => {
+     const child = spawn("/usr/bin/python3", args, { stdio: "ignore", env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8", NODE_ENV: "production" } });
+     let stopped = false;
+@@ -43,7 +55,7 @@ export async function runHaInventory(source: InventoryRoot, output: InventoryRoo
+       clearTimeout(escalation);
+       signal.removeEventListener("abort", stop);
+       if (code === 0 && !stopped && !failed && !signal.aborted) resolve();
+-      else reject(new Error("HA source inventory blocked or interrupted"));
++      else reject(new Error("HA filesystem helper blocked or interrupted"));
+     });
+     signal.addEventListener("abort", stop, { once: true });
+     if (signal.aborted) stop();
+diff --git a/scripts/ha-materialize.py b/scripts/ha-materialize.py
+new file mode 100644
+index 0000000..34720cc
+--- /dev/null
++++ b/scripts/ha-materialize.py
+@@ -0,0 +1,204 @@
++#!/usr/bin/env python3
++"""Reconstruct an authenticated replica in an empty private sibling tree.
++Move already verified objects without a second data copy; no live paths,
++overwrite, symlink traversal, mount crossing or arbitrary metadata.
++A partial result is never published and requires explicit recovery.
++"""
++import hashlib
++import json
++import os
++import re
++import runpy
++import signal
++import stat
++import sys
++import time
++import uuid
++
++# Reuse the packaged Linux descriptor/mount helpers, never a remote script.
++helper = runpy.run_path(os.path.join(os.path.dirname(__file__), "ha-file-inventory.py"))
++require, open_dir, identity, recheck_path, safe_name = (
++    helper[k] for k in ("require", "open_dir", "identity", "recheck_path", "safe_name"))
++fingerprint = helper["fingerprint"]
++FLAGS = helper["FLAGS"]
++CHUNK = 256 * 1024
++
++def encoded(value):
++    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
++
++def update(digest, value):
++    digest.update(encoded(value) + b"\n")
++
++def obj_id(dataset, path):
++    data = bytearray(hashlib.sha256(encoded(["homeio-ha-object-v1", dataset, path])).digest()[:16])
++    data[6] = (data[6] & 15) | 128
++    data[8] = (data[8] & 63) | 128
++    return str(uuid.UUID(bytes=bytes(data)))
++
++def private(fd):
++    s = os.fstat(fd)
++    require(s.st_uid == os.geteuid() and not s.st_mode & 0o077)
++
++def set_metadata(fd, entry):
++    uid, gid, mode, mtime = entry["uid"], entry["gid"], entry["mode"], int(entry["mtimeNs"])
++    require(all(type(x) is int for x in (uid, gid, mode)))
++    require(0 <= uid <= 0xfffffffe and 0 <= gid <= 0xfffffffe and 0 <= mode <= 0o777)
++    require(-(2**63) <= mtime < 2**63 and not os.listxattr(fd))
++    s = os.fstat(fd)
++    if (s.st_uid, s.st_gid) != (uid, gid):
++        os.fchown(fd, uid, gid)
++    os.fchmod(fd, mode)
++    os.utime(fd, ns=(s.st_atime_ns, mtime))
++    s = os.fstat(fd)
++    require((s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode), s.st_mtime_ns) == (uid, gid, mode, mtime))
++    os.fsync(fd)
++
++def materialize_file(source, parent, name, entry, dataset, mount, rate):
++    obj = "file-" + obj_id(dataset, entry["path"])
++    fd = os.open(obj, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=source)
++    try:
++        before = os.fstat(fd)
++        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_uid == os.geteuid()
++                and stat.S_IMODE(before.st_mode) == 0o600 and before.st_size == entry["bytes"]
++                and identity(fd)[2] == mount and not os.listxattr(fd))
++        digest = hashlib.sha256()
++        read = 0
++        start = time.monotonic()
++        while read < before.st_size:
++            data = os.read(fd, min(CHUNK, before.st_size - read))
++            require(data)
++            digest.update(data)
++            read += len(data)
++            wait = start + read / rate - time.monotonic()
++            if wait > 0:
++                time.sleep(wait)
++        require(digest.hexdigest() == entry["sha256"])
++        require(fingerprint(before) == fingerprint(os.fstat(fd)) ==
++                fingerprint(os.stat(obj, dir_fd=source, follow_symlinks=False)))
++        # Link is atomic and refuses an existing destination; then unlink the
++        # staging name. A crash between these operations leaves an uncommitted
++        # stage, not a published copy. No new full data allocation.
++        os.link(obj, name, src_dir_fd=source, dst_dir_fd=parent, follow_symlinks=False)
++        linked = os.stat(name, dir_fd=parent, follow_symlinks=False)
++        require((linked.st_dev, linked.st_ino, linked.st_nlink) == (before.st_dev, before.st_ino, 2))
++        os.unlink(obj, dir_fd=source)
++        require(os.fstat(fd).st_nlink == 1)
++        set_metadata(fd, entry)
++    finally:
++        os.close(fd)
++
++def reconstruct(source, target, manifest, scope, summary, mount, limit, rate):
++    digest = hashlib.sha256()
++    update(digest, ["homeio-ha-manifest-v1", scope["clusterId"], scope["generation"],
++                    scope["sourceNodeId"], scope["targetNodeId"], scope["checkpointId"],
++                    scope["previousCheckpointDigest"], scope["planDigest"], scope["datasetId"]])
++    stack = []
++    previous = None
++    entries = files = total = largest = consumed = 0
++    try:
++        while True:
++            line = manifest.readline(16385)
++            if not line:
++                break
++            consumed += len(line)
++            require(0 < len(line) <= 16384 and consumed <= limit and line.endswith(b"\n"))
++            entry = json.loads(line)
++            kind, path = entry["kind"], entry["path"]
++            require(kind in ("directory", "file") and type(path) is str)
++            require(set(entry) == ({"kind","path","mode","uid","gid","mtimeNs"} |
++                                   ({"bytes","sha256"} if kind == "file" else set())))
++            parts = path.split("/") if path else []
++            require(len(parts) <= 64 and len(path.encode("utf-8")) <= 4096)
++            key = tuple(safe_name(part) for part in parts)
++            require(previous is None or previous < key)
++            previous = key
++            entries += 1
++            require(entries <= summary["entries"])
++            record = [kind, path, entry["mode"], entry["uid"], entry["gid"], entry["mtimeNs"]]
++            if kind == "file":
++                require(type(entry["bytes"]) is int and 0 <= entry["bytes"] <= summary["largestFile"] and
++                        re.fullmatch("[a-f0-9]{64}", entry["sha256"]))
++                record += [entry["bytes"], entry["sha256"]]
++            update(digest, record)
++            if entries == 1:
++                require(kind == "directory" and not parts)
++                stack.append(((), os.dup(target), entry))
++                continue
++            require(parts)
++            parent = key[:-1]
++            while stack and stack[-1][0] != parent:
++                _, fd, meta = stack.pop()
++                try:
++                    set_metadata(fd, meta)
++                finally:
++                    os.close(fd)
++            require(stack and stack[-1][0] == parent)
++            parent_fd = stack[-1][1]
++            if kind == "directory":
++                os.mkdir(parts[-1], 0o700, dir_fd=parent_fd)
++                fd = os.open(parts[-1], FLAGS, dir_fd=parent_fd)
++                require(identity(fd)[2] == mount)
++                stack.append((key, fd, entry))
++            else:
++                files += 1
++                total += entry["bytes"]
++                largest = max(largest, entry["bytes"])
++                require(files <= summary["files"] and total <= summary["bytes"])
++                materialize_file(source, parent_fd, parts[-1], entry, scope["datasetId"], mount, rate)
++        require((entries, files, total, largest) ==
++                (summary["entries"], summary["files"], summary["bytes"], summary["largestFile"]))
++        update(digest, ["end", entries, files, total, largest])
++        require(digest.hexdigest() == summary["digest"])
++        with os.scandir(source) as children:
++            require(all(child.name == "manifest.ndjson" for child in children))
++        while stack:
++            _, fd, meta = stack.pop()
++            try:
++                set_metadata(fd, meta)
++            finally:
++                os.close(fd)
++    finally:
++        for _, fd, _ in stack:
++            os.close(fd)
++
++def main():
++    require(len(sys.argv) == 13)
++    source_path, target_path = sys.argv[1:3]
++    require(os.path.commonpath([source_path, target_path]) not in (source_path, target_path))
++    scope, summary = json.loads(sys.argv[9]), json.loads(sys.argv[10])
++    limit, rate = int(sys.argv[11]), int(sys.argv[12])
++    require(0 < limit <= 256 * 1024 * 1024 and 65536 <= rate <= 128 * 1024 * 1024)
++    source, target = open_dir(source_path), open_dir(target_path)
++    parent = open_dir(os.path.dirname(target_path))
++    try:
++        private(source)
++        private(target)
++        private(parent)
++        require(identity(source) == tuple(sys.argv[3:6]) and identity(target) == tuple(sys.argv[6:9]))
++        require(identity(source)[0] == identity(target)[0] and identity(source)[2] == identity(target)[2])
++        with os.scandir(target) as children:
++            require(next(children, None) is None)
++        fd = os.open("manifest.ndjson", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source)
++        with os.fdopen(fd, "rb") as manifest:
++            before = os.fstat(fd)
++            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_uid == os.geteuid()
++                    and stat.S_IMODE(before.st_mode) == 0o600 and 0 < before.st_size <= limit)
++            reconstruct(source, target, manifest, scope, summary, identity(target)[2], limit, rate)
++            require(fingerprint(before) == fingerprint(os.fstat(fd)) ==
++                    fingerprint(os.stat("manifest.ndjson", dir_fd=source, follow_symlinks=False)))
++        os.fsync(source)
++        os.fsync(parent)
++        recheck_path(source_path, source)
++        recheck_path(target_path, target)
++    finally:
++        os.close(parent)
++        os.close(target)
++        os.close(source)
++
++if __name__ == "__main__":
++    signal.signal(signal.SIGTERM, helper["interrupted"])
++    try:
++        main()
++    except Exception:
++        sys.stderr.write("HA materialization blocked\n")
++        sys.exit(1)
