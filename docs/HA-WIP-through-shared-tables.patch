@@ -1,0 +1,910 @@
+diff --git a/docs/HA-PROGRESS.md b/docs/HA-PROGRESS.md
+index a33c043..a533a1b 100644
+--- a/docs/HA-PROGRESS.md
++++ b/docs/HA-PROGRESS.md
+@@ -185,3 +185,16 @@ Repository instructions read (AGENTS.md, doc/contributing.md, doc/conventions.md
+ 
+ ## Phase 7c real PostgreSQL verification
+ - Ran two opt-in integration tests against a disposable PostgreSQL 16.16 server using actual Homeio migrations in two new test databases, loopback-only SCRAM authentication. Both passed: matching catalog equality across independent OIDs; added index changes fingerprint; removal restores equality; unknown table or empty migration ledger rejected. Previous mocked PostgreSQL checks remain 5/5. A temporary third-party embedded PostgreSQL binary was unpacked outside the repository only for this test; no runtime dependency or production data/credentials added. This validates the actual catalog SQL, not database data export, restore or takeover.
++
++## Phase 7d — portable encrypted user accounts with actual staged PostgreSQL restore
++- Standby-signed checkpoint-scoped ephemeral X25519 recipient offer with current durable role/trust, freshness and exact scope validation, source ephemeral key, HKDF-SHA256 and AES-256-GCM with field/offer-bound AAD. The account row is sealed to the standby; source key/session key is never exported. Source decrypts the existing TOTP and backup-code hash ciphertext only in memory; target reencrypts them using its own local Homeio key. Reject partial enrolment, unreadable secrets, altered offers/tags, wrong scope, recipient revocation and expired new offers. Recipient key/header must be securely persisted and authenticated by complete checkpoint coordinator; current implementation does not wire key exchange or persistence.
++- Fixed bounded keyset-paginated read-only snapshot export; exact staged DB name plus local checkpoint marker/nonce, fixed parameterized insertion and full ordered snapshot digest verification; failed restore rolls back the staging transaction. No write to production, no sessions imported, no workload activation. Caller must provision isolated database and marker, hold common snapshot and verify whole checkpoint. User accounts are ONE database table adapter; all remaining data policies still need real implementations.
++- 3/3 focused tests and real PostgreSQL 16.16 integration 1/1 passed, using 66 users through 64-row pagination, actual migration schema, separate source and target local encryption keys, existing session left behind, rejected wrong marker and digest with rollback to zero staged users. Targeted lint and full typecheck passed. No standard runtime secret/session logging or new dependencies.
++
++## Phase 7e — Cloudflare intent and shared settings staging
++- Reusable DB staging guard checks exact generated checkpoint DB name, local marker/nonce and repeatable-read transaction. Read only selected shared appearance, quiet hours, DND and Cloudflare settings from the same source snapshot as accounts. Validate complete credential triples; decrypt source credentials and seal to the recipient, reencrypt using its own Files credentials key. Target updates only the explicitly selected columns of a caller-seeded singleton in isolated staging and forces the tunnel disabled; returns nonsecret desired enable/domain for separately fenced activation. No Cloudflare API, tunnel or production workload operations.
++- Real PostgreSQL 16.16 with actual migrations: 6/6 account/catalog/combined ingress tests passed, including 66 accounts, node-local storage/Tailscale/telemetry preservation, separate destination settings key, source partial/unreadable ciphertext rejection, wrong digest/marker, and tampered ingress rollback of staged accounts and settings. Targeted ESLint and full typecheck passed. Remaining mixed settings fields and other data-policy adapters are not replicated yet. No key/session copying, no deployment.
++
++## Phase 7f — all five reviewed shared tables
++- Fixed shared-table allowlist, bounded PostgreSQL cursor under the common source transaction, sealed per-record content with exact ordered keys, row/column and digest checks. Raw JSON text preserves PostgreSQL arbitrary-precision JSON numeric values. Restore only to empty tables in the marked staging DB with fixed SQL parameters and normal FK constraints; rollback on failure.
++- Actual PostgreSQL 16.16 integration exported/restored desktop links, file-history settings, photo albums/people and album membership alongside users/ingress. Precision 9007199254740993 preserved. Photo row was an explicit test fixture; actual photo/path/embedding adapters still required. 6/6 real PG tests, targeted lint and typecheck passed.
+diff --git a/lib/server/modules/ha/__tests__/user-data-adapter.test.ts b/lib/server/modules/ha/__tests__/user-data-adapter.test.ts
+new file mode 100644
+index 0000000..2e15e5d
+--- /dev/null
++++ b/lib/server/modules/ha/__tests__/user-data-adapter.test.ts
+@@ -0,0 +1,261 @@
++import { randomUUID, randomBytes } from "node:crypto";
++import { mkdtemp, rm } from "node:fs/promises";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { Pool } from "pg";
++import { drizzle } from "drizzle-orm/node-postgres";
++import { migrate } from "drizzle-orm/node-postgres/migrator";
++import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++import { NodeIdentityStore, inspectPeerCertificate, type NodeIdentity, type PeerCertificate } from "../node-identity";
++import { markerForState } from "../enrollment-marker";
++import { parseClusterState } from "../state";
++import { type OperationalStatusContext } from "../operational-status";
++import type { CheckpointScope } from "../replica-manifest";
++import { createRecipientKeyOffer, createSecretSealer, createSecretOpener, type SecretEnvelope } from "../secret-envelope";
++import { sealPortableUser, openPortableUser, exportPortableUsers, restorePortableUsers, stagingDatabaseName, type PortableUser } from "../user-data-adapter";
++
++import { exportSharedTable, restoreSharedTable, type PortableSharedRow, type SharedSnapshot, type SharedTable } from "../shared-data-adapter";
++import { exportIngressSettings, restoreIngressSettings } from "../ingress-settings-adapter";
++import { encryptSecret as encryptFileSecret, decryptSecret as decryptFileSecret } from "@/lib/server/modules/files/secrets";
++
++const { env } = vi.hoisted(() => ({ env: { AUTH_SESSION_SECRET: "synthetic-source-session-key-for-test", AUTH_TOTP_ENCRYPTION_KEY: undefined } }));
++vi.mock("@/lib/server/env", () => ({ serverEnv: env }));
++import { encryptSecret, decryptSecret } from "@/lib/server/modules/auth/totp-crypto";
++
++const SOURCE_KEY = "synthetic-source-session-key-for-test";
++const TARGET_KEY = "synthetic-target-session-key-for-test";
++const secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
++const codes = JSON.stringify(["synthetic-hashed-backup-code"]);
++const stamp = "2026-01-01T00:00:00.000Z";
++let root: string, a: NodeIdentity, b: NodeIdentity;
++let primaryTrust: PeerCertificate[], standbyTrust: PeerCertificate[];
++let source: OperationalStatusContext, target: OperationalStatusContext, scope: CheckpointScope;
++const signal = () => new AbortController().signal;
++
++beforeAll(async () => {
++  root = await mkdtemp(join(tmpdir(), "homeio-ha-users-"));
++  a = await new NodeIdentityStore(join(root, "a")).initialize(randomUUID());
++  b = await new NodeIdentityStore(join(root, "b")).initialize(randomUUID());
++});
++afterAll(async () => { await rm(root, { recursive: true, force: true }); });
++afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
++beforeEach(() => {
++  env.AUTH_SESSION_SECRET = SOURCE_KEY;
++  const membership = { clusterId: randomUUID(), generation: 2, primaryNodeId: a.nodeId, members: [a.nodeId, b.nodeId] };
++  const primary = parseClusterState({ version: 1, nodeId: a.nodeId, revision: 1, role: "primary", membership, operation: null });
++  const standby = parseClusterState({ ...primary, nodeId: b.nodeId, role: "standby" });
++  primaryTrust = [inspectPeerCertificate(b.certificate, b.nodeId)];
++  standbyTrust = [inspectPeerCertificate(a.certificate, a.nodeId)];
++  source = { local: a, pairing: { activeTrust: async () => primaryTrust }, loadState: async () => primary, loadMarker: async () => markerForState(primary) };
++  target = { local: b, pairing: { activeTrust: async () => standbyTrust }, loadState: async () => standby, loadMarker: async () => markerForState(standby) };
++  scope = { version: 1, clusterId: membership.clusterId, generation: 2, sourceNodeId: a.nodeId, targetNodeId: b.nodeId,
++    checkpointId: randomUUID(), previousCheckpointDigest: null, planDigest: "a".repeat(64) };
++});
++
++function user() {
++  return { id: "synthetic-user", username: "test-only", password_hash: "synthetic-password-hash", created_at: stamp,
++    totp_secret: encryptSecret(secret), totp_enabled: true, totp_backup_codes: encryptSecret(codes),
++    totp_enrolled_at: stamp, tour_seen_at: null, password_changed_at: stamp };
++}
++
++describe("HA portable encrypted accounts", () => {
++  it("rewraps authenticator and recovery data under the destination's local key", async () => {
++    const session = await createRecipientKeyOffer(target, scope);
++    const sealer = await createSecretSealer(source, session.offer, scope);
++    const opener = await createSecretOpener(target, session, sealer.header);
++    try {
++      const original = user();
++      const wrapped = sealPortableUser(original, sealer);
++      expect(JSON.stringify(wrapped)).not.toContain(secret);
++      expect(JSON.stringify(wrapped)).not.toContain(original.password_hash);
++      expect(JSON.stringify(wrapped)).not.toContain(codes);
++      env.AUTH_SESSION_SECRET = TARGET_KEY;
++      const imported = openPortableUser(wrapped, opener);
++      expect(imported.totp_enabled).toBe(true);
++      expect(imported.password_hash).toBe(original.password_hash);
++      expect(decryptSecret(imported.totp_secret!)).toBe(secret);
++      expect(decryptSecret(imported.totp_backup_codes!)).toBe(codes);
++      expect(() => decryptSecret(original.totp_secret)).toThrow();
++      expect(() => openPortableUser({ ...wrapped, id: "different-user" }, opener)).toThrow("HA state: conflict");
++      expect(() => openPortableUser({ ...wrapped, envelope: { ...wrapped.envelope, tag: "A".repeat(22) } }, opener)).toThrow("HA state: conflict");
++    } finally { sealer.destroy(); opener.destroy(); }
++    expect(() => sealer.seal("test", "closed")).toThrow();
++  });
++
++  it("rejects altered, wrong-scope, expired and revoked recipient offers", async () => {
++    const session = await createRecipientKeyOffer(target, scope);
++    await expect(createSecretSealer(source, { ...session.offer, signature: "A".repeat(86) }, scope)).rejects.toMatchObject({ code: "conflict" });
++    await expect(createSecretSealer(source, session.offer, { ...scope, checkpointId: randomUUID() })).rejects.toMatchObject({ code: "conflict" });
++    vi.spyOn(Date, "now").mockReturnValue(session.offer.expiresAt + 1);
++    await expect(createSecretSealer(source, session.offer, scope)).rejects.toMatchObject({ code: "conflict" });
++    vi.restoreAllMocks();
++    primaryTrust = [];
++    await expect(createSecretSealer(source, session.offer, scope)).rejects.toMatchObject({ code: "conflict" });
++  });
++
++  it("fails closed on partially enrolled or unreadable source TOTP data", async () => {
++    const session = await createRecipientKeyOffer(target, scope);
++    const sealer = await createSecretSealer(source, session.offer, scope);
++    try {
++      const row = user();
++      expect(() => sealPortableUser({ ...row, totp_enabled: false }, sealer)).toThrow("HA state: conflict");
++      expect(() => sealPortableUser({ ...row, totp_secret: null }, sealer)).toThrow("HA state: conflict");
++      env.AUTH_SESSION_SECRET = TARGET_KEY;
++      expect(() => sealPortableUser(row, sealer)).toThrow("HA state: conflict");
++    } finally { sealer.destroy(); }
++  });
++});
++
++const testUrl = process.env.HOMEIO_HA_PG_TEST_URL;
++describe.skipIf(!testUrl)("HA actual PostgreSQL portable account transfer", () => {
++  it("exports users and ingress from one consistent DB, restores only to marked staging with destination keys, without sessions", async () => {
++    const url = new URL(testUrl!);
++    if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" || url.username !== "ha_test" ||
++        !url.port || url.port === "5432" || url.pathname !== "/postgres" || !url.password || url.search || url.hash) {
++      throw new Error("Use a dedicated loopback PostgreSQL test role on a nondefault port.");
++    }
++    const admin = new Pool({ connectionString: url.toString(), max: 1 });
++    const sourceDb = "ha_test_" + randomUUID().replaceAll("-", "");
++    const targetDb = stagingDatabaseName(scope.checkpointId);
++    const pools: Pool[] = [];
++    const created: string[] = [];
++    const session = await createRecipientKeyOffer(target, scope);
++    const sealer = await createSecretSealer(source, session.offer, scope);
++    const opener = await createSecretOpener(target, session, sealer.header);
++    try {
++      for (const name of [sourceDb, targetDb]) {
++        await admin.query(`CREATE DATABASE "${name}"`);
++        created.push(name);
++        const local = new URL(url); local.pathname = "/" + name;
++        const pool = new Pool({ connectionString: local.toString(), max: 1 }); pools.push(pool);
++        await migrate(drizzle(pool), { migrationsFolder: "drizzle" });
++      }
++      const [from, to] = pools;
++      const original = user();
++      const sourceFileKey = randomBytes(32).toString("base64");
++      const targetFileKey = randomBytes(32).toString("base64");
++      vi.stubEnv("FILES_CREDENTIALS_KEY", sourceFileKey);
++      const tunnel = encryptFileSecret("synthetic-tunnel-token");
++      const api = encryptFileSecret("synthetic-api-token");
++      await from.query(`INSERT INTO public.settings (id) VALUES ('singleton') ON CONFLICT DO NOTHING`);
++      await from.query(`UPDATE public.settings SET appearance_json='{"theme":"dark"}', quiet_hours_json='{"enabled":true}',
++        do_not_disturb=true, cloudflare_tunnel_enabled=true, cloudflare_tunnel_domain='example.invalid',
++        cloudflare_tunnel_token_ciphertext=$1, cloudflare_tunnel_token_iv=$2, cloudflare_tunnel_token_tag=$3,
++        cloudflare_api_token_ciphertext=$4, cloudflare_api_token_iv=$5, cloudflare_api_token_tag=$6,
++        tailscale_tailnet='source-local.invalid' WHERE id='singleton'`,
++        [tunnel.ciphertext, tunnel.iv, tunnel.tag, api.ciphertext, api.iv, api.tag]);
++      await to.query("INSERT INTO public.settings (id) VALUES ('singleton') ON CONFLICT DO NOTHING");
++      await to.query("UPDATE public.settings SET tailscale_tailnet='standby-local.invalid', telemetry_instance_id='target-local', default_storage_root='/standby', cloudflare_tunnel_enabled=true WHERE id='singleton'");
++      await from.query("INSERT INTO public.users (id, username, password_hash, created_at, totp_secret, totp_enabled, totp_backup_codes, totp_enrolled_at, password_changed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
++        [original.id, original.username, original.password_hash, stamp, original.totp_secret, true, original.totp_backup_codes, stamp, stamp]);
++      // Cross the bounded 64-row page boundary to exercise keyset pagination.
++      await from.query("INSERT INTO public.users(id,username,password_hash) SELECT 'bulk-' || lpad(i::text,3,'0'), 'bulk-' || i::text, 'synthetic-hash' FROM generate_series(1,65) i");
++      await from.query("INSERT INTO public.sessions (id, user_id, expires_at) VALUES ('synthetic-session',$1,now() + interval '1 day')", [original.id]);
++      await from.query("INSERT INTO public.desktop_links(id,name,url) VALUES ('link','Example','https://example.invalid')");
++      await from.query("INSERT INTO public.file_history_preferences(user_id,settings) VALUES ($1, '{\"counter\":9007199254740993}')", [original.id]);
++      await from.query("INSERT INTO public.photos(id,path,size_bytes,mtime,taken_at) VALUES ('photo','test.jpg',123,now(),now())");
++      await from.query("INSERT INTO public.photo_albums(id,name,cover_photo_id) VALUES ('album','Test Album','photo')");
++      await from.query("INSERT INTO public.photo_people(id,name,hidden) VALUES ('person','Test Person',true)");
++      await from.query("INSERT INTO public.photo_album_items(album_id,photo_id) VALUES ('album','photo')");
++      const tables: SharedTable[] = ["desktop_links", "file_history_preferences", "photo_albums", "photo_people", "photo_album_items"];
++      const shared = new Map<SharedTable, { records: PortableSharedRow[]; snapshot: SharedSnapshot }>();
++      const records: PortableUser[] = [];
++      const read = await from.connect();
++      let snapshot;
++      let ingress!: SecretEnvelope;
++      try {
++        await read.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++        snapshot = await exportPortableUsers(read, sealer, signal(), async record => { records.push(record); });
++        ingress = await exportIngressSettings(read, sealer, signal());
++        for (const table of tables) {
++          const records: PortableSharedRow[] = [];
++          const snapshot = await exportSharedTable({ client: read, table, sealer, signal: signal(), emit: async record => { records.push(record); } });
++          shared.set(table, { records, snapshot });
++        }
++        await read.query("COMMIT");
++      } finally { read.release(); }
++      expect(JSON.stringify(ingress)).not.toContain("synthetic-tunnel-token");
++      expect(JSON.stringify(ingress)).not.toContain("source-local.invalid");
++      const badSource = await from.connect();
++      try {
++        // A partially encrypted credential group must never be silently cleared.
++        await badSource.query("UPDATE public.settings SET cloudflare_tunnel_token_tag=NULL WHERE id='singleton'");
++        await badSource.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++        await expect(exportIngressSettings(badSource, sealer, signal())).rejects.toMatchObject({ code: "conflict" });
++        await badSource.query("ROLLBACK");
++        await badSource.query("UPDATE public.settings SET cloudflare_tunnel_token_tag=$1 WHERE id='singleton'", [tunnel.tag]);
++        vi.stubEnv("FILES_CREDENTIALS_KEY", targetFileKey);
++        await badSource.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++        await expect(exportIngressSettings(badSource, sealer, signal())).rejects.toMatchObject({ code: "conflict" });
++        await badSource.query("ROLLBACK");
++      } finally { badSource.release(); }
++      expect(snapshot.rows).toBe(66);
++      expect(JSON.stringify(records)).not.toContain(secret);
++      const nonce = randomBytes(32).toString("hex");
++      await to.query("CREATE SCHEMA homeio_ha_stage");
++      await to.query("CREATE TABLE homeio_ha_stage.marker (checkpoint_id text NOT NULL, nonce text NOT NULL)");
++      await to.query("INSERT INTO homeio_ha_stage.marker VALUES ($1,$2)", [scope.checkpointId, nonce]);
++      const write = await to.connect();
++      env.AUTH_SESSION_SECRET = TARGET_KEY;
++      vi.stubEnv("FILES_CREDENTIALS_KEY", targetFileKey);
++      const input = async function* () { yield* records; };
++      try {
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await expect(restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: "0".repeat(64), opener,
++          records: input(), expected: snapshot, signal: signal() })).rejects.toMatchObject({ code: "conflict" });
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await expect(restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener,
++          records: input(), expected: { ...snapshot, digest: "0".repeat(64) }, signal: signal() })).rejects.toMatchObject({ code: "conflict" });
++        expect((await write.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(0);
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await expect(restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener,
++          records: input(), expected: snapshot, signal: signal() })).resolves.toEqual(snapshot);
++        // The account and ingress adapters share this same isolated transaction.
++        await expect(restoreIngressSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce,
++          opener, envelope: { ...ingress, tag: "A".repeat(22) }, signal: signal() })).rejects.toMatchObject({ code: "conflict" });
++        expect((await write.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(0);
++        expect((await write.query("SELECT cloudflare_tunnel_enabled AS enabled FROM public.settings WHERE id='singleton'")).rows[0].enabled).toBe(true);
++        await write.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
++        await restorePortableUsers({ client: write, checkpointId: scope.checkpointId, localNonce: nonce, opener,
++          records: input(), expected: snapshot, signal: signal() });
++        await expect(restoreIngressSettings({ client: write, checkpointId: scope.checkpointId, localNonce: nonce,
++          opener, envelope: ingress, signal: signal() })).resolves.toEqual({ tunnelDesiredEnabled: true, domain: "example.invalid" });
++        // The photo row is a test fixture for a separate, not-yet-implemented
++        // photo adapter; album membership retains its real foreign key.
++        await write.query("INSERT INTO public.photos(id,path,size_bytes,mtime,taken_at) VALUES ('photo','test.jpg',123,now(),now())");
++        for (const table of tables) {
++          const dataset = shared.get(table)!;
++          const stream = async function* () { yield* dataset.records; };
++          await expect(restoreSharedTable({ client: write, table, checkpointId: scope.checkpointId, localNonce: nonce,
++            opener, records: stream(), expected: dataset.snapshot, signal: signal() })).resolves.toEqual(dataset.snapshot);
++        }
++        await write.query("COMMIT");
++      } finally { write.release(); }
++      const actual = (await to.query("SELECT to_jsonb(u) AS row FROM public.users u WHERE id='synthetic-user'")).rows[0].row;
++      expect(actual.password_hash).toBe(original.password_hash);
++      expect(decryptSecret(actual.totp_secret)).toBe(secret);
++      expect(decryptSecret(actual.totp_backup_codes)).toBe(codes);
++      expect((await to.query("SELECT 1 FROM public.sessions")).rows).toHaveLength(0);
++      expect((await to.query("SELECT count(*)::int AS count FROM public.users")).rows[0].count).toBe(66);
++      const settings = (await to.query("SELECT * FROM public.settings WHERE id='singleton'")).rows[0];
++      expect(settings).toMatchObject({ appearance_json: { theme: "dark" }, do_not_disturb: true,
++        quiet_hours_json: { enabled: true }, cloudflare_tunnel_enabled: false, cloudflare_tunnel_domain: "example.invalid",
++        tailscale_tailnet: "standby-local.invalid", telemetry_instance_id: "target-local", default_storage_root: "/standby" });
++      expect(decryptFileSecret({ ciphertext: settings.cloudflare_tunnel_token_ciphertext,
++        iv: settings.cloudflare_tunnel_token_iv, tag: settings.cloudflare_tunnel_token_tag })).toBe("synthetic-tunnel-token");
++      expect(decryptFileSecret({ ciphertext: settings.cloudflare_api_token_ciphertext,
++        iv: settings.cloudflare_api_token_iv, tag: settings.cloudflare_api_token_tag })).toBe("synthetic-api-token");
++      expect(() => decryptFileSecret(tunnel)).toThrow();
++      expect((await to.query("SELECT url FROM public.desktop_links")).rows[0].url).toBe("https://example.invalid");
++      expect((await to.query("SELECT settings->>'counter' AS counter FROM public.file_history_preferences")).rows[0].counter).toBe("9007199254740993");
++      expect((await to.query("SELECT cover_photo_id FROM public.photo_albums")).rows[0].cover_photo_id).toBe("photo");
++      expect((await to.query("SELECT hidden FROM public.photo_people")).rows[0].hidden).toBe(true);
++      expect((await to.query("SELECT album_id,photo_id FROM public.photo_album_items")).rows[0]).toEqual({ album_id: "album", photo_id: "photo" });
++    } finally {
++      sealer.destroy(); opener.destroy();
++      await Promise.all(pools.map(pool => pool.end()));
++      try { for (const name of created) await admin.query(`DROP DATABASE "${name}"`); }
++      finally { await admin.end(); }
++    }
++  }, 60_000);
++});
+diff --git a/lib/server/modules/ha/database-stage-guard.ts b/lib/server/modules/ha/database-stage-guard.ts
+new file mode 100644
+index 0000000..16a3996
+--- /dev/null
++++ b/lib/server/modules/ha/database-stage-guard.ts
+@@ -0,0 +1,28 @@
++import "server-only";
++import type { PoolClient } from "pg";
++import { z } from "zod";
++import { ClusterStateError } from "./state";
++type Client = Pick<PoolClient, "query">;
++function conflict(): never { throw new ClusterStateError("conflict"); }
++export async function transactionMode(client: Client, readonly: boolean) {
++  const result = await client.query<{ isolation: string; readonly: string }>(
++    "SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS readonly");
++  if (result.rows[0]?.isolation !== "repeatable read" || result.rows[0]?.readonly !== (readonly ? "on" : "off")) conflict();
++}
++
++export function stagingDatabaseName(checkpointId: string) {
++  const parsed = z.uuid().safeParse(checkpointId);
++  if (!parsed.success || parsed.data !== parsed.data.toLowerCase()) conflict();
++  return "homeio_ha_stage_" + parsed.data.replaceAll("-", "");
++}
++
++export async function assertStagingDatabase(client: Client, checkpointId: string, localNonce: string) {
++  if (!/^[a-f0-9]{64}$/.test(localNonce)) conflict();
++  await transactionMode(client, false);
++  const database = await client.query<{ name: string }>("SELECT current_database() AS name");
++  if (database.rows[0]?.name !== stagingDatabaseName(checkpointId)) conflict();
++  const marker = await client.query<{ checkpoint_id: string; nonce: string }>(
++    "SELECT checkpoint_id, nonce FROM homeio_ha_stage.marker LIMIT 2");
++  if (marker.rows.length !== 1 || marker.rows[0].checkpoint_id !== checkpointId ||
++      marker.rows[0].nonce !== localNonce) conflict();
++}
+diff --git a/lib/server/modules/ha/ingress-settings-adapter.ts b/lib/server/modules/ha/ingress-settings-adapter.ts
+new file mode 100644
+index 0000000..cf3236e
+--- /dev/null
++++ b/lib/server/modules/ha/ingress-settings-adapter.ts
+@@ -0,0 +1,108 @@
++import "server-only";
++
++import type { PoolClient } from "pg";
++import { z } from "zod";
++import { decryptSecret, encryptSecret } from "@/lib/server/modules/files/secrets";
++import type { createSecretOpener, createSecretSealer, SecretEnvelope } from "./secret-envelope";
++import { transactionMode, assertStagingDatabase } from "./database-stage-guard";
++import { ClusterStateError } from "./state";
++
++type Client = Pick<PoolClient, "query">;
++type Sealer = Pick<Awaited<ReturnType<typeof createSecretSealer>>, "seal">;
++type Opener = Pick<Awaited<ReturnType<typeof createSecretOpener>>, "open">;
++const label = "settings:shared-cloudflare-v1";
++const object = z.record(z.string(), z.unknown());
++const nullable = z.string().min(1).max(16 * 1024).nullable();
++const domain = z.string().min(1).max(253).refine(value =>
++  value === value.toLowerCase() && value.split(".").every(part =>
++    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part))).nullable();
++const common = {
++  appearance_json: object, do_not_disturb: z.boolean(), quiet_hours_json: object,
++  cloudflare_tunnel_enabled: z.boolean(), cloudflare_tunnel_domain: domain,
++};
++const storedSchema = z.strictObject({
++  ...common,
++  cloudflare_tunnel_token_ciphertext: nullable, cloudflare_tunnel_token_iv: nullable, cloudflare_tunnel_token_tag: nullable,
++  cloudflare_api_token_ciphertext: nullable, cloudflare_api_token_iv: nullable, cloudflare_api_token_tag: nullable,
++});
++const portableSchema = z.strictObject({ ...common, tunnelToken: nullable, apiToken: nullable });
++type Portable = z.infer<typeof portableSchema>;
++
++function conflict(): never { throw new ClusterStateError("conflict"); }
++function decode(ciphertext: string | null, iv: string | null, tag: string | null) {
++  if (ciphertext === null && iv === null && tag === null) return null;
++  if (!ciphertext || !iv || !tag) conflict();
++  return decryptSecret({ ciphertext, iv, tag });
++}
++function ready(input: Portable) {
++  if (input.cloudflare_tunnel_enabled && (!input.cloudflare_tunnel_domain || !input.tunnelToken)) conflict();
++}
++
++/** Export only reviewed shared UI preferences and desired Cloudflare config
++ * atomically from the caller's consistent read-only database snapshot. No
++ * node-local identity or other mixed settings fields included. Tokens are
++ * rewrapped to the recipient's key, never sent as source-key ciphertext.
++ */
++export async function exportIngressSettings(client: Client, sealer: Sealer, signal: AbortSignal) {
++  try {
++    signal.throwIfAborted();
++    await transactionMode(client, true);
++    const result = await client.query<{ row: unknown }>(`
++      SELECT CASE WHEN octet_length(to_jsonb(s)::text) <= 65536 THEN to_jsonb(s) END AS row
++      FROM (SELECT appearance_json, do_not_disturb, quiet_hours_json,
++        cloudflare_tunnel_enabled, cloudflare_tunnel_domain,
++        cloudflare_tunnel_token_ciphertext, cloudflare_tunnel_token_iv, cloudflare_tunnel_token_tag,
++        cloudflare_api_token_ciphertext, cloudflare_api_token_iv, cloudflare_api_token_tag
++        FROM public.settings WHERE id = 'singleton') s`);
++    if (result.rows.length !== 1) conflict();
++    const stored = storedSchema.parse(result.rows[0].row);
++    const portable = portableSchema.parse({
++      appearance_json: stored.appearance_json, do_not_disturb: stored.do_not_disturb, quiet_hours_json: stored.quiet_hours_json,
++      cloudflare_tunnel_enabled: stored.cloudflare_tunnel_enabled, cloudflare_tunnel_domain: stored.cloudflare_tunnel_domain,
++      tunnelToken: decode(stored.cloudflare_tunnel_token_ciphertext, stored.cloudflare_tunnel_token_iv, stored.cloudflare_tunnel_token_tag),
++      apiToken: decode(stored.cloudflare_api_token_ciphertext, stored.cloudflare_api_token_iv, stored.cloudflare_api_token_tag),
++    });
++    ready(portable);
++    signal.throwIfAborted();
++    return sealer.seal(label, JSON.stringify(portable));
++  } catch { return conflict(); }
++}
++
++function encode(plain: string | null) {
++  return plain ? encryptSecret(plain) : { ciphertext: null, iv: null, tag: null };
++}
++
++/** Restore only into independently provisioned marked staging database.
++ * Preserve the local settings row and every nonselected column; tunnel flag
++ * ALWAYS false on staging, even when source desired ingress is enabled.
++ * Return desired state (nonsecret) for a separately fenced promotion step.
++ * No process starts, Cloudflare API calls or writes to live target settings.
++ */
++export async function restoreIngressSettings(options: {
++  client: Client; checkpointId: string; localNonce: string; opener: Opener;
++  envelope: SecretEnvelope; signal: AbortSignal;
++}) {
++  const { client, checkpointId, localNonce, opener, envelope, signal } = options;
++  try {
++    signal.throwIfAborted();
++    await assertStagingDatabase(client, checkpointId, localNonce);
++    const desired = portableSchema.parse(JSON.parse(opener.open(label, envelope)));
++    ready(desired);
++    const token = encode(desired.tunnelToken), api = encode(desired.apiToken);
++    const result = await client.query(`
++      UPDATE public.settings SET appearance_json=$1::jsonb, do_not_disturb=$2, quiet_hours_json=$3::jsonb,
++        cloudflare_tunnel_enabled=false, cloudflare_tunnel_domain=$4,
++        cloudflare_tunnel_token_ciphertext=$5, cloudflare_tunnel_token_iv=$6, cloudflare_tunnel_token_tag=$7,
++        cloudflare_api_token_ciphertext=$8, cloudflare_api_token_iv=$9, cloudflare_api_token_tag=$10
++      WHERE id = 'singleton'`, [
++      JSON.stringify(desired.appearance_json), desired.do_not_disturb, JSON.stringify(desired.quiet_hours_json),
++      desired.cloudflare_tunnel_domain, token.ciphertext, token.iv, token.tag, api.ciphertext, api.iv, api.tag,
++    ]);
++    if (result.rowCount !== 1) conflict();
++    signal.throwIfAborted();
++    return { tunnelDesiredEnabled: desired.cloudflare_tunnel_enabled, domain: desired.cloudflare_tunnel_domain };
++  } catch {
++    await client.query("ROLLBACK").catch(() => undefined);
++    return conflict();
++  }
++}
+diff --git a/lib/server/modules/ha/secret-envelope.ts b/lib/server/modules/ha/secret-envelope.ts
+new file mode 100644
+index 0000000..f7129e5
+--- /dev/null
++++ b/lib/server/modules/ha/secret-envelope.ts
+@@ -0,0 +1,165 @@
++import "server-only";
++
++import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync,
++  hkdfSync, randomBytes, sign, verify, X509Certificate, type KeyObject } from "node:crypto";
++import { z } from "zod";
++import { checkpointScopeSchema, type CheckpointScope } from "./replica-manifest";
++import { readOperationalContext, type OperationalStatusContext } from "./operational-status";
++import { ClusterStateError } from "./state";
++
++const MAX_SECRET_BYTES = 64 * 1024;
++const OFFER_MS = 5 * 60_000;
++const publicKeySchema = z.string().regex(/^[A-Za-z0-9_-]{59}$/);
++const digest = z.string().regex(/^[a-f0-9]{64}$/);
++const signatureSchema = z.string().regex(/^[A-Za-z0-9_-]{86}$/);
++const offerSchema = z.strictObject({
++  scope: checkpointScopeSchema, publicKey: publicKeySchema,
++  issuedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
++  expiresAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
++  signature: signatureSchema,
++});
++const headerSchema = z.strictObject({ recipientOfferDigest: digest, sourcePublicKey: publicKeySchema });
++const envelopeSchema = z.strictObject({
++  nonce: z.string().regex(/^[A-Za-z0-9_-]{16}$/),
++  ciphertext: z.string().regex(/^[A-Za-z0-9_-]+$/).max(Math.ceil(MAX_SECRET_BYTES / 3) * 4),
++  tag: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
++});
++export type RecipientKeyOffer = z.infer<typeof offerSchema>;
++export type SecretTransferHeader = z.infer<typeof headerSchema>;
++export type SecretEnvelope = z.infer<typeof envelopeSchema>;
++type RecipientSession = { offer: RecipientKeyOffer; privateKey: KeyObject };
++
++function invalid(): never { throw new ClusterStateError("conflict"); }
++function parse<T>(schema: z.ZodType<T>, value: unknown): T {
++  const result = schema.safeParse(value);
++  if (!result.success) invalid();
++  return result.data;
++}
++function publicBytes(key: KeyObject) {
++  return key.export({ type: "spki", format: "der" }).toString("base64url");
++}
++function publicKey(encoded: string) {
++  const der = Buffer.from(encoded, "base64url");
++  if (der.length !== 44 || der.toString("base64url") !== encoded) invalid();
++  const key = createPublicKey({ key: der, type: "spki", format: "der" });
++  if (key.asymmetricKeyType !== "x25519" || publicBytes(key) !== encoded) invalid();
++  return key;
++}
++function payload(offer: Omit<RecipientKeyOffer, "signature">) {
++  return Buffer.from(JSON.stringify(["homeio-ha-db-recipient-v1", offer.scope,
++    offer.publicKey, offer.issuedAt, offer.expiresAt]));
++}
++function offerDigest(offer: RecipientKeyOffer) {
++  return createHash("sha256").update(payload(offer)).update(offer.signature).digest("hex");
++}
++async function peerFor(context: OperationalStatusContext, scope: CheckpointScope, source: boolean) {
++  const { state, trust } = await readOperationalContext(context);
++  const local = source ? scope.sourceNodeId : scope.targetNodeId;
++  const remote = source ? scope.targetNodeId : scope.sourceNodeId;
++  if (state.role !== (source ? "primary" : "standby") || state.operation || state.nodeId !== local ||
++      state.membership.clusterId !== scope.clusterId || state.membership.generation !== scope.generation ||
++      state.membership.primaryNodeId !== scope.sourceNodeId || !state.membership.members.includes(remote)) invalid();
++  const peers = trust.filter(peer => peer.nodeId === remote);
++  if (peers.length !== 1) invalid();
++  return peers[0];
++}
++
++/** Standby creates a checkpoint-specific ephemeral X25519 key offer signed
++ * by its existing Ed25519 node identity. Private key is never serialized here.
++ * A coordinator must hold/persist it securely for the pending checkpoint;
++ * losing it requires a fresh checkpoint, never a plaintext fallback.
++ */
++export async function createRecipientKeyOffer(context: OperationalStatusContext, scopeInput: CheckpointScope): Promise<RecipientSession> {
++  const scope = parse(checkpointScopeSchema, scopeInput);
++  await peerFor(context, scope, false);
++  const keys = generateKeyPairSync("x25519");
++  const now = Date.now();
++  const body = { scope, publicKey: publicBytes(keys.publicKey), issuedAt: now, expiresAt: now + OFFER_MS };
++  const offer = parse(offerSchema, { ...body, signature: sign(null, payload(body), context.local.privateKey).toString("base64url") });
++  return { offer, privateKey: keys.privateKey };
++}
++
++function derive(privateKey: KeyObject, remote: KeyObject, header: SecretTransferHeader, offer: RecipientKeyOffer) {
++  const shared = diffieHellman({ privateKey, publicKey: remote });
++  try {
++    const salt = createHash("sha256").update(JSON.stringify(["homeio-ha-db-seal-v1", offer.scope, header])).digest();
++    return Buffer.from(hkdfSync("sha256", shared, salt, "homeio database portable secret v1", 32));
++  } finally { shared.fill(0); }
++}
++function aad(header: SecretTransferHeader, label: string) {
++  if (!/^[a-zA-Z0-9:._-]{1,256}$/.test(label)) invalid();
++  return Buffer.from(JSON.stringify(["homeio-ha-db-field-v1", header, label]));
++}
++function exactDecode(value: string, expected?: number) {
++  const data = Buffer.from(value, "base64url");
++  if ((expected !== undefined && data.length !== expected) || data.toString("base64url") !== value) invalid();
++  return data;
++}
++
++/** Source accepts only a fresh target-signed key offer from current durable
++ * membership. Ciphertexts bind the exact scope, recipient, sender ephemeral
++ * key and per-record label. Only target can open them; no host key copy.
++ */
++export async function createSecretSealer(context: OperationalStatusContext, offerInput: unknown, expected: CheckpointScope) {
++  try {
++    const offer = parse(offerSchema, offerInput);
++    if (JSON.stringify(offer.scope) !== JSON.stringify(parse(checkpointScopeSchema, expected))) invalid();
++    const peer = await peerFor(context, offer.scope, true);
++    const now = Date.now();
++    if (offer.issuedAt > now + 30_000 || offer.expiresAt <= now || offer.expiresAt <= offer.issuedAt ||
++        offer.expiresAt - offer.issuedAt > OFFER_MS ||
++        !verify(null, payload(offer), new X509Certificate(peer.certificate).publicKey, exactDecode(offer.signature, 64))) invalid();
++    const keys = generateKeyPairSync("x25519");
++    const header = parse(headerSchema, { recipientOfferDigest: offerDigest(offer), sourcePublicKey: publicBytes(keys.publicKey) });
++    const key = derive(keys.privateKey, publicKey(offer.publicKey), header, offer);
++    let destroyed = false;
++    return {
++      header,
++      seal(label: string, plaintext: string): SecretEnvelope {
++        if (destroyed || typeof plaintext !== "string" || !plaintext.length || Buffer.byteLength(plaintext) > MAX_SECRET_BYTES) invalid();
++        const nonce = randomBytes(12);
++        const cipher = createCipheriv("aes-256-gcm", key, nonce);
++        cipher.setAAD(aad(header, label));
++        const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
++        return { nonce: nonce.toString("base64url"), ciphertext: ciphertext.toString("base64url"), tag: cipher.getAuthTag().toString("base64url") };
++      },
++      destroy() { destroyed = true; key.fill(0); },
++    };
++  } catch { return invalid(); }
++}
++
++/** Target opens only a locally retained offer/key and a transfer header from
++ * the fully verified source checkpoint. Authentication of the source header
++ * is the signed checkpoint/manifest's responsibility. Does not grant restore
++ * or activation permission. Expired offers may decrypt existing checkpoints
++ * because they were admitted before capture; no new source offer is accepted.
++ */
++export async function createSecretOpener(context: OperationalStatusContext, session: RecipientSession, headerInput: unknown) {
++  try {
++    const offer = parse(offerSchema, session.offer);
++    await peerFor(context, offer.scope, false);
++    const header = parse(headerSchema, headerInput);
++    if (header.recipientOfferDigest !== offerDigest(offer) ||
++        publicBytes(createPublicKey(session.privateKey)) !== offer.publicKey ||
++        !verify(null, payload(offer), new X509Certificate(context.local.certificate).publicKey, exactDecode(offer.signature, 64))) invalid();
++    const key = derive(session.privateKey, publicKey(header.sourcePublicKey), header, offer);
++    let destroyed = false;
++    return {
++      open(label: string, input: unknown): string {
++        try {
++          if (destroyed) invalid();
++          const envelope = parse(envelopeSchema, input);
++          const data = exactDecode(envelope.ciphertext);
++          if (!data.length || data.length > MAX_SECRET_BYTES) invalid();
++          const decipher = createDecipheriv("aes-256-gcm", key, exactDecode(envelope.nonce, 12));
++          decipher.setAAD(aad(header, label));
++          decipher.setAuthTag(exactDecode(envelope.tag, 16));
++          const plain = Buffer.concat([decipher.update(data), decipher.final()]);
++          try { return new TextDecoder("utf-8", { fatal: true }).decode(plain); }
++          finally { plain.fill(0); }
++        } catch { return invalid(); }
++      },
++      destroy() { destroyed = true; key.fill(0); },
++    };
++  } catch { return invalid(); }
++}
+diff --git a/lib/server/modules/ha/shared-data-adapter.ts b/lib/server/modules/ha/shared-data-adapter.ts
+new file mode 100644
+index 0000000..01e305f
+--- /dev/null
++++ b/lib/server/modules/ha/shared-data-adapter.ts
+@@ -0,0 +1,138 @@
++import "server-only";
++
++import { createHash } from "node:crypto";
++import type { PoolClient } from "pg";
++import { tableDisposition } from "./data-policy";
++import { assertStagingDatabase, transactionMode } from "./database-stage-guard";
++import type { createSecretSealer, createSecretOpener, SecretEnvelope } from "./secret-envelope";
++import { ClusterStateError } from "./state";
++
++const specs = {
++  desktop_links: { keys: ["id"], columns: ["id", "name", "url", "icon_url", "created_at"] },
++  file_history_preferences: { keys: ["user_id"], columns: ["user_id", "settings"] },
++  photo_albums: { keys: ["id"], columns: ["id", "name", "cover_photo_id", "created_at"] },
++  photo_people: { keys: ["id"], columns: ["id", "name", "hidden", "cover_face_id", "created_at"] },
++  photo_album_items: { keys: ["album_id", "photo_id"], columns: ["album_id", "photo_id", "added_at"] },
++} as const;
++export type SharedTable = keyof typeof specs;
++type Spec = { keys: readonly string[]; columns: readonly string[] };
++type Client = Pick<PoolClient, "query">;
++type Sealer = Pick<Awaited<ReturnType<typeof createSecretSealer>>, "seal">;
++type Opener = Pick<Awaited<ReturnType<typeof createSecretOpener>>, "open">;
++export type PortableSharedRow = { keys: string[]; envelope: SecretEnvelope };
++export type SharedSnapshot = { table: SharedTable; rows: number; digest: string };
++const MAX_ROWS = 10_000_000;
++const MAX_ROW_BYTES = 64 * 1024;
++function conflict(): never { throw new ClusterStateError("conflict"); }
++function approved(table: SharedTable): Spec {
++  if (!Object.hasOwn(specs, table) || tableDisposition(table) !== "shared") conflict();
++  return specs[table];
++}
++function rowKeys(raw: unknown, spec: Spec): string[] {
++  if (typeof raw !== "string" || Buffer.byteLength(raw) > MAX_ROW_BYTES) conflict();
++  const row: unknown = JSON.parse(raw);
++  if (!row || typeof row !== "object" || Array.isArray(row)) conflict();
++  const data = row as Record<string, unknown>;
++  if (Object.keys(data).length !== spec.columns.length || !spec.columns.every(column => Object.hasOwn(data, column))) conflict();
++  return spec.keys.map(key => {
++    const value = data[key];
++    if (typeof value !== "string" || !value.length || Buffer.byteLength(value) > 1024 || value.includes("\0")) conflict();
++    return value;
++  });
++}
++function label(table: SharedTable, keys: readonly string[]) {
++  return "shared:" + table + ":" + createHash("sha256").update(JSON.stringify(keys)).digest("hex");
++}
++function ordered(previous: string[] | undefined, current: string[]) {
++  if (!previous) return;
++  for (let i = 0; i < current.length; i++) {
++    const cmp = Buffer.compare(Buffer.from(previous[i]), Buffer.from(current[i]));
++    if (cmp < 0) return;
++    if (cmp > 0) conflict();
++  }
++  conflict();
++}
++function hashFor(table: SharedTable) {
++  return createHash("sha256").update(JSON.stringify(["homeio-ha-shared-table-v1", table]) + "\n");
++}
++function recordBytes(record: PortableSharedRow) { return JSON.stringify([record.keys, record.envelope]) + "\n"; }
++
++/** Explicit shared-table allowlist only. One bounded PostgreSQL cursor within
++ * the common read-only snapshot, fixed SQL identifiers from the local spec.
++ * Preserve raw JSON text (including arbitrary-precision JSON numeric values).
++ */
++export async function exportSharedTable(options: {
++  client: Client; table: SharedTable; sealer: Sealer; signal: AbortSignal;
++  emit: (row: PortableSharedRow) => Promise<void>;
++}): Promise<SharedSnapshot> {
++  const { client, table, sealer, signal, emit } = options;
++  try {
++    const spec = approved(table);
++    await transactionMode(client, true);
++    const columns = spec.columns.join(", ");
++    const order = spec.keys.map(key => key + ' COLLATE "C"').join(", ");
++    await client.query(`DECLARE homeio_ha_shared_cursor NO SCROLL CURSOR FOR
++      SELECT CASE WHEN octet_length(to_jsonb(r)::text) <= ${MAX_ROW_BYTES} THEN to_jsonb(r)::text END AS row
++      FROM (SELECT ${columns} FROM public.${table}) r ORDER BY ${order}`);
++    const hash = hashFor(table);
++    let previous: string[] | undefined, rows = 0;
++    for (;;) {
++      signal.throwIfAborted();
++      const page = await client.query<{ row: string | null }>("FETCH FORWARD 64 FROM homeio_ha_shared_cursor");
++      if (!page.rows.length) break;
++      for (const item of page.rows) {
++        signal.throwIfAborted();
++        const keys = rowKeys(item.row, spec);
++        ordered(previous, keys);
++        if (++rows > MAX_ROWS) conflict();
++        const record = { keys, envelope: sealer.seal(label(table, keys), item.row!) };
++        hash.update(recordBytes(record));
++        await emit(record);
++        previous = keys;
++      }
++    }
++    await client.query("CLOSE homeio_ha_shared_cursor");
++    return { table, rows, digest: hash.digest("hex") };
++  } catch { return conflict(); } // Caller rolls back common source snapshot on failure.
++}
++
++/** Exact reviewed columns; insert into an empty, marked staging table only.
++ * Existing FK constraints enforce dependency order, not disabled triggers.
++ * Any failed row/digest rolls back the complete staging transaction.
++ */
++export async function restoreSharedTable(options: {
++  client: Client; table: SharedTable; checkpointId: string; localNonce: string; opener: Opener;
++  records: AsyncIterable<PortableSharedRow>; expected: SharedSnapshot; signal: AbortSignal;
++}) {
++  const { client, table, checkpointId, localNonce, opener, records, expected, signal } = options;
++  try {
++    const spec = approved(table);
++    if (expected.table !== table || !Number.isSafeInteger(expected.rows) || expected.rows < 0 ||
++        expected.rows > MAX_ROWS || !/^[a-f0-9]{64}$/.test(expected.digest)) conflict();
++    await assertStagingDatabase(client, checkpointId, localNonce);
++    if ((await client.query(`SELECT 1 FROM public.${table} LIMIT 1`)).rows.length) conflict();
++    const columns = spec.columns.join(", ");
++    const hash = hashFor(table);
++    let previous: string[] | undefined, rows = 0;
++    for await (const record of records) {
++      signal.throwIfAborted();
++      if (!Array.isArray(record.keys) || record.keys.length !== spec.keys.length ||
++          record.keys.some(key => typeof key !== "string" || !key.length || Buffer.byteLength(key) > 1024)) conflict();
++      const raw = opener.open(label(table, record.keys), record.envelope);
++      const keys = rowKeys(raw, spec);
++      if (JSON.stringify(keys) !== JSON.stringify(record.keys)) conflict();
++      ordered(previous, keys);
++      if (++rows > expected.rows) conflict();
++      hash.update(recordBytes(record));
++      await client.query(`INSERT INTO public.${table} (${columns}) SELECT ${columns}
++        FROM jsonb_populate_record(NULL::public.${table}, $1::jsonb)`, [raw]);
++      previous = keys;
++    }
++    signal.throwIfAborted();
++    if (rows !== expected.rows || hash.digest("hex") !== expected.digest) conflict();
++    return expected;
++  } catch {
++    await client.query("ROLLBACK").catch(() => undefined);
++    return conflict();
++  }
++}
+diff --git a/lib/server/modules/ha/user-data-adapter.ts b/lib/server/modules/ha/user-data-adapter.ts
+new file mode 100644
+index 0000000..064638e
+--- /dev/null
++++ b/lib/server/modules/ha/user-data-adapter.ts
+@@ -0,0 +1,153 @@
++import "server-only";
++
++import { createHash } from "node:crypto";
++import type { PoolClient, QueryResult } from "pg";
++import { z } from "zod";
++import { decryptSecret, encryptSecret } from "@/lib/server/modules/auth/totp-crypto";
++import type { createSecretSealer, createSecretOpener, SecretEnvelope } from "./secret-envelope";
++import { ClusterStateError } from "./state";
++import { assertStagingDatabase, transactionMode } from "./database-stage-guard";
++export { stagingDatabaseName } from "./database-stage-guard";
++
++const MAX_USERS = 100_000;
++const PAGE = 64;
++const date = z.string().max(64).refine(value => Number.isFinite(Date.parse(value)));
++const nullableSecret = z.string().min(1).max(32 * 1024).nullable();
++const userSchema = z.strictObject({
++  id: z.string().min(1).max(256), username: z.string().min(1).max(1024),
++  password_hash: z.string().min(1).max(4096), created_at: date,
++  totp_secret: nullableSecret, totp_enabled: z.boolean(), totp_backup_codes: nullableSecret,
++  totp_enrolled_at: date.nullable(), tour_seen_at: date.nullable(), password_changed_at: date.nullable(),
++});
++const idSchema = z.string().min(1).max(256);
++type User = z.infer<typeof userSchema>;
++type Sealer = Pick<Awaited<ReturnType<typeof createSecretSealer>>, "seal">;
++type Opener = Pick<Awaited<ReturnType<typeof createSecretOpener>>, "open">;
++export type PortableUser = { id: string; envelope: SecretEnvelope };
++export type UserSnapshot = { rows: number; digest: string };
++type Client = Pick<PoolClient, "query">;
++
++function conflict(): never { throw new ClusterStateError("conflict"); }
++function label(id: string) { return "users:" + createHash("sha256").update(id).digest("hex"); }
++function ordered(previous: string | null, next: string) {
++  if (previous !== null && Buffer.compare(Buffer.from(previous), Buffer.from(next)) >= 0) conflict();
++}
++function shape(row: User) {
++  // A partially completed TOTP enrollment needs explicit completion or
++  // cancellation before taking a consistent account snapshot.
++  if (row.totp_enabled ? !row.totp_secret : Boolean(row.totp_secret || row.totp_backup_codes || row.totp_enrolled_at)) conflict();
++}
++function validatePlain(row: User) {
++  shape(row);
++  if (row.totp_secret && !/^[A-Z2-7]{16,128}$/.test(row.totp_secret)) conflict();
++  if (row.totp_backup_codes) {
++    const parsed: unknown = JSON.parse(row.totp_backup_codes);
++    if (!Array.isArray(parsed) || parsed.length > 100 ||
++        parsed.some(value => typeof value !== "string" || !value.length || value.length > 512)) conflict();
++  }
++}
++
++/** Rewrap the entire account row; source TOTP/session encryption keys never
++ * leave the source. Password hashes and user IDs survive, sessions do not
++ * participate. No plaintext account/secret record is written to a spool.
++ */
++export function sealPortableUser(input: unknown, sealer: Sealer): PortableUser {
++  try {
++    const row = userSchema.parse(input);
++    shape(row);
++    const plain = {
++      ...row,
++      totp_secret: row.totp_secret ? decryptSecret(row.totp_secret) : null,
++      totp_backup_codes: row.totp_backup_codes ? decryptSecret(row.totp_backup_codes) : null,
++    };
++    validatePlain(plain);
++    return { id: row.id, envelope: sealer.seal(label(row.id), JSON.stringify(plain)) };
++  } catch { return conflict(); }
++}
++
++export function openPortableUser(record: PortableUser, opener: Opener): User {
++  try {
++    const id = idSchema.parse(record.id);
++    const row = userSchema.parse(JSON.parse(opener.open(label(id), record.envelope)));
++    if (row.id !== id) conflict();
++    validatePlain(row);
++    return { ...row, totp_secret: row.totp_secret ? encryptSecret(row.totp_secret) : null,
++      totp_backup_codes: row.totp_backup_codes ? encryptSecret(row.totp_backup_codes) : null };
++  } catch { return conflict(); }
++}
++
++function digestStart() { return createHash("sha256").update("homeio-ha-users-v1\n"); }
++function recordBytes(record: PortableUser) { return JSON.stringify([record.id, record.envelope]) + "\n"; }
++
++/** Export bounded batches under the caller's already-open consistent DB
++ * snapshot. All future database table adapters must use this SAME transaction.
++ * The caller owns source quiescence, capture key/header persistence and spool.
++ */
++export async function exportPortableUsers(client: Client, sealer: Sealer, signal: AbortSignal,
++  emit: (record: PortableUser) => Promise<void>): Promise<UserSnapshot> {
++  try {
++    await transactionMode(client, true);
++    const hash = digestStart();
++    let rows = 0, previous: string | null = null;
++    for (;;) {
++      signal.throwIfAborted();
++      const page: QueryResult<{ id: string; row: unknown }> = await client.query<{ id: string; row: unknown }>(`
++        SELECT id, CASE WHEN octet_length(to_jsonb(u)::text) <= 65536 THEN to_jsonb(u) END AS row
++        FROM public.users u WHERE ($1::text IS NULL OR id COLLATE "C" > $1 COLLATE "C")
++        ORDER BY id COLLATE "C" LIMIT ${PAGE}`, [previous]);
++      if (!page.rows.length) break;
++      for (const item of page.rows) {
++        signal.throwIfAborted();
++        const row = sealPortableUser(item.row, sealer);
++        if (row.id !== item.id || ++rows > MAX_USERS) conflict();
++        ordered(previous, row.id);
++        hash.update(recordBytes(row));
++        await emit(row);
++        previous = row.id;
++      }
++      if (page.rows.length < PAGE) break;
++    }
++    return { rows, digest: hash.digest("hex") };
++  } catch { return conflict(); }
++}
++
++/** Insert only into an independently provisioned EMPTY staging database,
++ * with checkpoint-specific name and locally persisted marker. No production
++ * truncate/update/delete, no commits or activation. On failure roll back the
++ * entire staging transaction; caller must discard the connection if rollback
++ * itself fails. All fields are fixed SQL parameters.
++ */
++export async function restorePortableUsers(options: {
++  client: Client; checkpointId: string; localNonce: string; opener: Opener;
++  records: AsyncIterable<PortableUser>; expected: UserSnapshot; signal: AbortSignal;
++}) {
++  const { client, checkpointId, localNonce, opener, records, expected, signal } = options;
++  try {
++    if (!Number.isSafeInteger(expected.rows) || expected.rows < 0 || expected.rows > MAX_USERS ||
++        !/^[a-f0-9]{64}$/.test(expected.digest)) conflict();
++    await assertStagingDatabase(client, checkpointId, localNonce);
++    if ((await client.query("SELECT 1 FROM public.users LIMIT 1")).rows.length) conflict();
++    const hash = digestStart();
++    let rows = 0, previous: string | null = null;
++    for await (const record of records) {
++      signal.throwIfAborted();
++      const user = openPortableUser(record, opener);
++      ordered(previous, user.id);
++      if (++rows > expected.rows) conflict();
++      hash.update(recordBytes(record));
++      await client.query(`
++        INSERT INTO public.users (id, username, password_hash, created_at, totp_secret, totp_enabled,
++          totp_backup_codes, totp_enrolled_at, tour_seen_at, password_changed_at)
++        SELECT id, username, password_hash, created_at, totp_secret, totp_enabled,
++          totp_backup_codes, totp_enrolled_at, tour_seen_at, password_changed_at
++        FROM jsonb_populate_record(NULL::public.users, $1::jsonb)`, [JSON.stringify(user)]);
++      previous = user.id;
++    }
++    signal.throwIfAborted();
++    if (rows !== expected.rows || hash.digest("hex") !== expected.digest) conflict();
++    return { rows, digest: expected.digest };
++  } catch {
++    await client.query("ROLLBACK").catch(() => undefined);
++    return conflict();
++  }
++}
